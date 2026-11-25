@@ -201,6 +201,19 @@
     </div>
 
     <div class="card">
+      <div class="muted" style="margin-bottom:6px">云端网关（写入设备 NVS，保存后立即重连）</div>
+      <div class="muted" id="gw-cur" style="margin-bottom:8px">--</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input id="gw-url" placeholder="ws://host:8081/ws/" style="min-width:260px;flex:1 1 260px">
+        <button onclick="gwSave()">保存并重连</button>
+        <span class="muted" id="gw-stat"></span>
+      </div>
+      <div class="muted" style="margin-top:6px">
+        填到 /ws/ 即可，设备会自动拼 session id；保存成功后会断开当前对话并重连（约 3~5 s）。
+      </div>
+    </div>
+
+    <div class="card">
       <div class="muted" style="margin-bottom:8px">时长构成</div>
       <div class="cp-pie">
         <canvas id="cp-pie" width="380" height="380"></canvas>
@@ -469,12 +482,45 @@ async function cpStatus() {
     const ses = s.session || {}, b = s.busy || {};
     $('#cp-sess').textContent = ses.state || '--';
     $('#cp-busy').textContent = '打卡 ' + (b.punch ? '忙' : '空闲') + ' · 抓拍 ' + (b.capture || 0);
+
+    const lk = s.link || {};
+    $('#gw-cur').textContent = (lk.uri || '（未配置）') + (lk.connected ? ' · 已连接' : ' · 未连接');
   } catch (e) { /* 离线时保留上一次读数 */ }
+}
+
+async function gwLoad() {
+  try {
+    const g = await (await fetch('/api/system/gateway?_=' + Date.now(), { cache: 'no-store' })).json();
+    $('#gw-cur').textContent = (g.ws_base || '（未配置）') +
+      (g.connected ? ' · 已连接' : ' · 未连接');
+    if (g.ws_base && !$('#gw-url').value) $('#gw-url').value = g.ws_base;
+  } catch (e) { /* 离线时保留上一次读数 */ }
+}
+
+async function gwSave() {
+  const u = ($('#gw-url').value || '').trim();
+  if (!/^wss?:\/\//.test(u)) {
+    $('#gw-stat').textContent = '地址必须以 ws:// 或 wss:// 开头';
+    return;
+  }
+  $('#gw-stat').textContent = '保存中…';
+  try {
+    const r = await fetch('/api/system/gateway?url=' + encodeURIComponent(u), { method: 'POST' });
+    const j = await r.json();
+    if (j.ok) {
+      $('#gw-stat').textContent = '已保存，设备重连中…';
+      setTimeout(gwLoad, 5000);
+    } else {
+      $('#gw-stat').textContent = '失败：' + (j.error || '?');
+    }
+  } catch (e) {
+    $('#gw-stat').textContent = '请求失败';
+  }
 }
 
 function cpStart() {
   if (cpPollT) return;
-  cpPoll(); cpStatus();
+  cpPoll(); cpStatus(); gwLoad();
   cpPollT = setInterval(cpPoll, 2000);
   cpStatT = setInterval(cpStatus, 3000);
   cpLiveT = setInterval(cpLive, 1000);

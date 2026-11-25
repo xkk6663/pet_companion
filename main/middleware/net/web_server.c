@@ -1178,6 +1178,65 @@ static esp_err_t handler_api_reboot(httpd_req_t *req)
 }
 
 /* ---------------------------------------------------------------------------
+ *  /api/system/gateway —— 读写设备网关基址（NVS pet_cfg/ws_base）
+ *    GET  → {"ok":1,"ws_base":"ws://…/ws/","connected":true,"session":"xz-s31-…"}
+ *    POST ?url=ws%3A%2F%2Fhost%3A8081%2Fws%2F
+ *         → 写 NVS + 异步 stop/start 重连（≈3~5 s）
+ *  ★ 这是 ws_client_set_uri() 的唯一调用点：此前它没有任何调用者，
+ *    "地址由网页管理端配置"只是注释里的承诺 —— 固件漏注入 PET_GATEWAY_URL
+ *    时设备就永远离线（2026-11-25 实机踩到）。现在地址可持久化在 NVS，
+ *    换服务器/重刷固件都不再依赖构建环境。
+ * ------------------------------------------------------------------------- */
+static void gw_restart_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(300));     /* 先让 HTTP 响应发出去 */
+    ESP_LOGI(TAG, "gateway restart: stop link");
+    ws_client_stop();
+    esp_err_t e = ws_client_start();
+    ESP_LOGI(TAG, "gateway restart: start=%s", esp_err_to_name(e));
+    vTaskDelete(NULL);
+}
+
+static esp_err_t handler_api_gateway(httpd_req_t *req)
+{
+    log_req(req, "system/gateway");
+
+    char base[96] = "";
+    ws_client_get_base_uri(base, sizeof(base));
+
+    if (req->method == HTTP_GET) {
+        char body[224];
+        snprintf(body, sizeof(body),
+                 "{\"ok\":1,\"ws_base\":\"%s\",\"connected\":%s,\"session\":\"%s\"}",
+                 base, ws_client_is_connected() ? "true" : "false",
+                 ws_client_get_session_id() ? ws_client_get_session_id() : "");
+        return send_json(req, body);
+    }
+
+    char url[128] = "";
+    if (query_get(req, "url", url, sizeof(url)) != ESP_OK || url[0] == '\0') {
+        return send_json(req, "{\"error\":\"no_url\"}");
+    }
+    if (strncmp(url, "ws://", 5) != 0 && strncmp(url, "wss://", 6) != 0) {
+        return send_json(req, "{\"error\":\"bad_scheme\"}");
+    }
+    esp_err_t e = ws_client_set_uri(url);
+    if (e != ESP_OK) {
+        char body[128];
+        snprintf(body, sizeof(body), "{\"error\":\"set_failed\",\"rc\":\"%s\"}",
+                 esp_err_to_name(e));
+        return send_json(req, body);
+    }
+    /* 重连任务走内部栈（F35）：它只做 stop/start，不碰 flash IO */
+    if (xTaskCreate(gw_restart_task, "gw_restart", 3072, NULL, 4, NULL) != pdPASS) {
+        return send_json(req, "{\"ok\":1,\"restart\":\"no_mem\"}");
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    return send_json(req, "{\"ok\":1,\"restart\":1}");
+}
+
+/* ---------------------------------------------------------------------------
  *  GET /api/system/status —— 一句话看全设备（联调/云端探活都用它）
  * ------------------------------------------------------------------------- */
 static esp_err_t handler_api_status(httpd_req_t *req)
@@ -1953,6 +2012,9 @@ static const httpd_uri_t s_uris[] = {
     /* ---- §76 设备端真实界面抓取（RGB framebuffer）---- */
     { .uri = "/api/display/frame",   .method = HTTP_GET,    .handler = handler_display_frame,     .user_ctx = NULL },
     { .uri = "/api/display/shot",    .method = HTTP_GET,    .handler = handler_display_shot,      .user_ctx = NULL },
+    /* ---- 2026-11-25 云端网关地址（NVS 持久化 + 热重连）---- */
+    { .uri = "/api/system/gateway",  .method = HTTP_GET,    .handler = handler_api_gateway,      .user_ctx = NULL },
+    { .uri = "/api/system/gateway",  .method = HTTP_POST,   .handler = handler_api_gateway,      .user_ctx = NULL },
 };
 
 /* ★ 独立推流实例只挂这一条：长连接任务与管理任务彻底分离。 */
