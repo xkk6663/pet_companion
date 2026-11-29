@@ -223,7 +223,10 @@ Content-Type: text/plain
 - `button_service.c/.h`：删除 `button_service_set_volume_keys_enabled()` 与其标志位
   （VOL± 现在永远是系统音量，接口已无调用方）。
 - `miniapp_runtime.h`：栈说明从“16KB PSRAM”改成“8KB 内部 RAM + 开机提前创建”的真实原因。
-- 文档：本文新增；`S12_小应用Lua_API与生成规范.md` 修正模板首帧与云入口；可行性计划加“已落地”抬头。
+- 文档：本文新增；`S12_小应用Lua_API与生成规范.md` 修正模板首帧与云入口；可行性计划加“已落地”抬头；
+  `S11` 评估加时效性说明。
+- 清理后增量构建通过（`display_audio_photo.bin` 0x7d54f0，app 分区余 6%），代码与本文已入本地
+  git（`514f30d`）；`docs/求职`、`docs/汇报`、`docs/CIS评估台` 属于个人资料，未纳入该次提交。
 
 ## 13. 验收清单（改完必须走的真机步骤）
 
