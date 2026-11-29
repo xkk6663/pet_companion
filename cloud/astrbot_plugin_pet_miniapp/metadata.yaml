@@ -1,0 +1,21 @@
+name: astrbot_plugin_pet_miniapp
+display_name: 一句话生成小应用
+short_desc: 大肥鱼现场给桌宠写一个 Lua 小应用，并经网关下发到设备上跑起来
+desc: >-
+  把「一句话生成小应用」搬进 AstrBot：模型侧多一条 pet_miniapp_build 工具，
+  LLM 按设备真实硬件（800×480 屏、SET/MODE/VOL±、灯、喇叭）写 Lua 源码，
+  插件把源码 POST 给 pet-gateway 的 /miniapp/deploy，网关落盘成设备可下载的
+  URL 后下发 miniapp_install，设备沙箱验证通过才切换。
+  · 生成失败/超限/设备离线都返回明确原因，不让模型编造"已经做好了"；
+  · 设备回 runtime_not_enabled 时如实说明固件运行时未启用；
+  · 指令侧提供 /小应用（状态）、/小应用开关、/小应用示例。
+help: 微信里说"给桌宠做个番茄钟"即触发；发 /小应用 看设备是否支持。
+version: 1.0.0
+author: dafy
+repo: ""
+astrbot_version: ">=4.17.0"
+tags:
+  - 小应用
+  - Lua
+  - 桌宠
+  - 生成

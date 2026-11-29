@@ -52,6 +52,8 @@
 #include "middleware/face_db/face_db.h"              /* ★ S8-1 人脸库（特征索引落盘） */
 #include "middleware/camera/punch_service.h"         /* ★ S8-2b 打卡落盘（开机复位一次状态） */
 #include "middleware/mem_diag.h"
+#include "middleware/miniapp/miniapp_builtin.h"   /* ★ 内置 Lua 示例：开机装进仓库 */
+#include "middleware/miniapp/miniapp_runtime.h"   /* ★ 运行时任务提前占位（internal 栈） */
 
 static const char *TAG = "main";
 
@@ -777,6 +779,11 @@ void app_main(void)
     ESP_ERROR_CHECK(fs_service_mount());
     MEM_STAGE(TAG, "after fs_service_mount");
 
+    /* ★ 2026-11-29：内置 Lua 示例（贪吃蛇/2048/打砖块）在这里补装。
+     *   必须异步：写 littlefs 属 cache-disabled 段，UI 任务栈和时延都扛不住
+     *   （曾因在 LVGL 线程直接装包 + 8.7KB 大数组栈，导致上电 Stack protection fault）。 */
+    miniapp_builtin_sync_async();
+
     /* ★ P0：先推进启动失败计数，再决定是否走安全模式。
      *   必须在任何重初始化（音频/相机/模型/蓝牙）之前，否则"安全模式"
      *   本身也会被上一次的崩溃路径拖死。 */
@@ -1039,6 +1046,16 @@ void app_main(void)
      *   之后每次开屏保复用（见 page_main.c / overlay_wp_particles.c）。 */
     PageManager_Load(&Page_Main);       /* stack root */
     MEM_STAGE(TAG, "after main page load");
+
+    /* ★ 小应用运行时任务必须在这里建：开机后段 internal 只剩 ~16 KB 且被切碎，
+     *   等到用户点开 APPS 再 xTaskCreate(8 KB 内部栈) 基本必失败
+     *   （2026-11-29 实测 task create failed → 所有小应用都打不开）。
+     *   此刻 largest 还有 ~19 KB，先占下 8 KB，任务平时只在队列上睡。 */
+    esp_err_t mre = miniapp_runtime_start();
+    if (mre != ESP_OK) {
+        ESP_LOGW(TAG, "miniapp runtime not started: %s", esp_err_to_name(mre));
+    }
+    MEM_STAGE(TAG, "after miniapp_runtime_start");
 
     /* ★ P0：走到这里说明 FS/显示/音频/Wi-Fi/Web/UI 全链路都活着，
      *   清掉启动失败计数；下一次若在到达这里之前崩，计数会重新累计。 */

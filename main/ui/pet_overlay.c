@@ -1486,6 +1486,19 @@ void pet_overlay_show(void)
     }
 }
 
+void pet_overlay_set_suspend(bool on)
+{
+    /* 只在 LVGL 线程调用（page_miniapp 的 create/destroy 里）。 */
+    if (s_timer == NULL) {
+        return;
+    }
+    if (on) {
+        lv_timer_pause(s_timer);
+    } else {
+        lv_timer_resume(s_timer);
+    }
+}
+
 void pet_overlay_hide(void)
 {
     if (s_win) {

@@ -21,8 +21,15 @@
 #    ★ 历史：§28 双 OTA 6+6MB → S5 v1 单 app 7MB + srmodels 3MB + storage 5.875MB
 #      （已烧录验证）→ S5 v1.1 仅改名 srmodels→model（用户拍板保持已验证布局）→
 #      S5 v1.2 删 model、storage 9.29MB（§60 素材超盘被迫扩容，用户拍板删 model）。
+#    ★ 2026-11-28 S12 M1：接入 Lua 运行时（Lua 5.4.4 静态库实测 text 145KB）
+#      ⇒ app 再涨 ~150KB，原 0x7C0000（7.75MB）不够，故 ota_0 0x7C0000 → 0x860000
+#      （8.79MB），storage 0x7E0000/0x820000 → 0x880000/0x780000（7.5MB）。
+#      littlefs 实体只有 6.51MB（fonts 2.74 + models 3.49 + icons 0.14），7.5MB 仍余 ~1MB。
+#      0x20000+0x860000=0x880000 → 0x880000+0x780000=0x1000000 ✓（仍排满 16MB）
+#      ★ storage 偏移变了 ⇒ 必须重烧一次 storage.bin（`idf.py storage-flash`），
+#        且 app 槽变大 ⇒ 首次必须**全量** flash（`idf.py flash`），不能只 app-flash。
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
 otadata,  data, ota,     0x11000,  0x2000,
-ota_0,    app,  ota_0,   0x20000,  0x7C0000,
-storage,  data, littlefs, 0x7E0000, 0x820000,
+ota_0,    app,  ota_0,   0x20000,  0x860000,
+storage,  data, littlefs, 0x880000, 0x780000,

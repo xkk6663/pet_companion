@@ -48,8 +48,8 @@ static const char *TAG = "NET_TIME";
  *   6144 仍留 1.8 KB 余量；省下的 2 KB 内部 RAM 让给 BT host。
  *   回退条件：`[stack]` 报表 net_time 出现 hwm < 768 B（判"偏紧"）⇒ 恢复 8192。 */
 #define NET_TIME_TASK_STACK   6144
-#define NET_TIME_TASK_PRIO    4
-#define NET_TIME_TASK_CORE    0
+#define NET_TIME_TASK_PRIO    2   /* ★ 低于 LVGL(4)：SNTP/TLS 卡一下也不许抢 UI */
+#define NET_TIME_TASK_CORE    1   /* ★ 挪到 core1：TLS 握手是纯 CPU，放 core0 会把 LVGL 冻几秒 */
 
 /* HTTP 一次读取 1KB；和风 7 天 JSON 约 1.5~2KB，缓冲留足 */
 #define NET_TIME_HTTP_BUF     8192

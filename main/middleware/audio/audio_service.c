@@ -21,6 +21,7 @@
 #include "audio_service.h"
 #include "middleware/mem_diag.h"
 #include "3rd/ringbuf/ringbuf.h"
+#include "esp_timer.h"
 
 static const char *TAG = "AUDIO_SVC";
 
@@ -168,6 +169,66 @@ esp_err_t audio_service_ext_claim(const audio_ext_fmt_t *fmt)
     }
     xSemaphoreGive(audio_mux);
     return err;
+}
+
+static volatile uint32_t s_out_active_ms;
+
+void audio_service_ext_mark_output(void)
+{
+    s_out_active_ms = (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+bool audio_service_ext_output_active(void)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    return (uint32_t)(now - s_out_active_ms) < 80u;
+}
+
+esp_err_t audio_service_ext_write_mono_duplex(const void *pcm, size_t bytes)
+{
+    if (!pcm || !bytes) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if ((bytes & 1) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (audio_service_ext_output_active()) {
+        return ESP_ERR_INVALID_STATE;    /* 正在放 TTS/音乐：这一声丢掉，别插进人声 */
+    }
+    if (xSemaphoreTake(audio_mux, pdMS_TO_TICKS(5)) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;    /* 音频服务在忙：绝不阻塞音效任务 */
+    }
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (s_ext_mode == AUDIO_EXT_EXCLUSIVE) {
+        const int16_t *src = (const int16_t *)pcm;
+        int16_t buf[640];                 /* 320 帧 × 2ch */
+        size_t frames = bytes / 2;
+        size_t done = 0;
+        while (done < frames) {
+            size_t n = frames - done;
+            if (n > 320) {
+                n = 320;
+            }
+            for (size_t i = 0; i < n; i++) {
+                buf[i * 2] = src[done + i];
+                buf[i * 2 + 1] = src[done + i];
+            }
+            esp_err_t w = esp_codec_dev_write(spk_codec_dev, buf, n * 4);
+            if (w != ESP_OK) {
+                err = w;
+                break;
+            }
+            err = ESP_OK;
+            done += n;
+        }
+    }
+    xSemaphoreGive(audio_mux);
+    return err;
+}
+
+bool audio_service_ext_is_exclusive(void)
+{
+    return s_ext_mode == AUDIO_EXT_EXCLUSIVE;
 }
 
 esp_err_t audio_service_ext_write(const void *pcm, size_t bytes)

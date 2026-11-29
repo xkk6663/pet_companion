@@ -1,0 +1,34 @@
+{
+  "enabled": {
+    "description": "启用小应用生成（注册 pet_miniapp_build 并响应 /小应用 指令）",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后工具会被摘除；已装到设备上的应用不受影响"
+  },
+  "gateway_base": {
+    "description": "pet-gateway 地址（AstrBot 容器内访问宿主机）",
+    "type": "string",
+    "default": "http://172.18.0.1:8081",
+    "hint": "容器到宿主机的 docker bridge 地址；不要填 127.0.0.1"
+  },
+  "default_session_id": {
+    "description": "兜底设备会话 id",
+    "type": "string",
+    "default": "",
+    "hint": "留空时按会话自动识别（xz-s31- 前缀）；设备会话里不用填"
+  },
+  "max_code_bytes": {
+    "description": "单次生成的 Lua 源码上限（字节）",
+    "type": "int",
+    "default": 8192,
+    "slider": {"min": 1024, "max": 65536, "step": 1024},
+    "hint": "固件硬上限 64KB；8000 字节已足够写一个带界面的小应用，越小成功率越高"
+  },
+  "deploy_timeout": {
+    "description": "等设备回执的超时（秒）",
+    "type": "int",
+    "default": 60,
+    "slider": {"min": 20, "max": 180, "step": 10},
+    "hint": "设备要下载源码、验 MD5、起候选 VM、提交首帧，留足时间"
+  }
+}

@@ -57,6 +57,7 @@
 #include "ai_punch.h"
 #include "ai_action.h"
 #include "ai_music.h"
+#include "ai_miniapp.h"
 #include "music_source.h"
 #include "middleware/audio/media_player_service.h"  /* 反向抢占：起会话前停歌 */
 #include "middleware/periph/safe_reboot.h"
@@ -419,6 +420,7 @@ static esp_err_t xz_play_write_cb(uint8_t *data, int size, void *ctx)
     }
 
     int64_t t0 = esp_timer_get_time();
+    audio_service_ext_mark_output();   /* TTS/音乐在写喇叭：小应用音效此时自动避让 */
     esp_err_t ret = (esp_codec_dev_write(s_spk, data, size) >= 0) ? ESP_OK : ESP_FAIL;
     uint32_t wr_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
     if (wr_ms > 30) {
@@ -803,6 +805,7 @@ static esp_err_t tools_attach_once(void)
         { "punch",   ai_punch_attach   },
         { "music",   ai_music_attach   },
         { "device",  ai_device_attach  },
+        { "miniapp", ai_miniapp_attach  },   /* S12：云端下发 Lua 小应用 */
     };
     for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
         ret = tab[i].fn(s_mcp);
@@ -811,7 +814,7 @@ static esp_err_t tools_attach_once(void)
             return ret;
         }
     }
-    ESP_LOGI(TAG, "mcp tool shells attached (15 tools, idle engine)");
+    ESP_LOGI(TAG, "mcp tool shells attached (16 tools, idle engine)");
     return ESP_OK;
 }
 

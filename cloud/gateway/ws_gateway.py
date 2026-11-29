@@ -15,6 +15,7 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import itertools
 import json
@@ -22,6 +23,7 @@ import logging
 import os
 import re
 import struct
+import subprocess
 import time
 import uuid
 import wave
@@ -29,7 +31,7 @@ from pathlib import Path
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 # ---------------------------------------------------------------- 配置
@@ -43,6 +45,12 @@ DEFAULT_CONFIG = {
     "astrbot_api_key": "",
     "session_prefix": "xz-s31-",
     "tts_enabled": True,
+    # 流式 TTS（DashScope SSE → lame → MP3 分块下发）。关掉即回到"整段合成后
+    # 落静态文件"的老路径，用于设备端不支持 chunked 时的快速回退。
+    "tts_stream": True,
+    # 按句流水：LLM 一吐出句子就先合成下发（首响提前，但语音可能先于文字）。
+    # 关掉即回到"整段回复一次性 TTS"的老时序。
+    "tts_pipeline": True,
     "asr_enabled": True,
     "static_dir": str(BASE_DIR / "static"),
     # AstrBot 的图片/语音落盘目录（宿主机路径；容器内是 /AstrBot/data/attachments）。
@@ -51,6 +59,9 @@ DEFAULT_CONFIG = {
     "command_table": ["打卡", "拍照", "点歌", "换壁纸", "自拍"],
     "log_file": str(BASE_DIR / "gateway.log"),
     "max_pcm_seconds": 10,
+    # 小应用（/miniapp/*）下发时要给设备的绝对前缀。设备在 NAT 后，
+    # 只能按 URL 去拉源码 ⇒ 必须是公网可达地址，不能靠请求头推断。
+    "public_base": "",
 }
 
 def load_config() -> dict:
@@ -227,8 +238,188 @@ def tts_shorten(text: str) -> str:
     return cut
 
 
+# ---------------------------------------------------------------- 流式 TTS
+# ★ 2026-11-11 为什么要流式（实测数据）：
+#   整段合成 = POST 等待 1417ms（长句 3.2s）→ 落盘 → 设备再来下载，首声要等
+#   1.4~3.2s；而 DashScope 支持 SSE（`X-DashScope-SSE: enable`），首个音频块
+#   704ms 就到，经 lame 管道输出 MP3 首字节 745ms。⇒ 首响省 ~0.7~2.4s。
+#   `parameters.stream=true` 单独无效，必须带 SSE 头（已实测）。
+#
+# 流程：设备 GET /tts/<tok>.mp3 → 网关 SSE 拉 PCM(24k/mono/16bit) → lame stdin
+#       → MP3(48kbps) 分块 chunked 下发 → 设备边下边播（与静态 MP3 同一解码路径）。
+TTS_STREAM_TTL = 180        # 令牌寿命：设备要在这个时间内来取（正常 <1s）
+_tts_streams: dict[str, tuple[float, str]] = {}
+
+# ★ 复用同一条到 DashScope 的 TLS 连接：每次新建 ClientSession 都要重新
+#   握手（实测 100~200 ms），而 TTS 是"每句话一次"，这笔开销直接落在首响上。
+_tts_session: aiohttp.ClientSession | None = None
+
+
+def _get_tts_session() -> aiohttp.ClientSession:
+    global _tts_session
+    if _tts_session is None or _tts_session.closed:
+        _tts_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(keepalive_timeout=90, limit=8))
+    return _tts_session
+
+
+def _tts_streams_prune() -> None:
+    now = time.time()
+    for k in [k for k, (ts, _) in _tts_streams.items() if now - ts > TTS_STREAM_TTL]:
+        _tts_streams.pop(k, None)
+
+
+async def _sse_pcm_chunks(text: str):
+    """DashScope SSE → 裸 PCM 分块（已剥掉首块 WAV 头）。"""
+    p = PROVIDERS["tts"]
+    url = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
+    payload = {
+        "model": p["model"],
+        "input": {
+            "text": text,
+            "voice": p["voice"],
+            "format": p["format"],
+            "sample_rate": p["sample_rate"],
+        },
+    }
+    if p.get("instruction"):
+        payload["input"]["instruction"] = p["instruction"]
+    headers = {"Authorization": f"Bearer {p['api_key']}",
+               "Content-Type": "application/json",
+               "X-DashScope-SSE": "enable"}
+    timeout = aiohttp.ClientTimeout(total=p["timeout"], sock_read=15)
+    session = _get_tts_session()
+    resp = None
+    try:
+        resp = await session.post(url, json=payload, headers=headers, timeout=timeout)
+        ctype = resp.headers.get("Content-Type", "")
+        if resp.status != 200 or "event-stream" not in ctype:
+            body = await resp.text()
+            raise RuntimeError(f"TTS SSE HTTP {resp.status}: {body[:200]}")
+        buf = b""
+        head = b""
+        stripped = False
+        async for chunk in resp.content.iter_any():
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                line = line.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                try:
+                    obj = json.loads(line[5:].strip() or b"{}")
+                except Exception:  # noqa: BLE001  心跳/非 JSON 事件直接跳过
+                    continue
+                d = ((obj.get("output") or {}).get("audio") or {}).get("data")
+                if not d:
+                    continue
+                pcm = base64.b64decode(d)
+                if not stripped:
+                    # 首块带 RIFF 头，其后全是裸 PCM；头可能跨块，先攒再剥
+                    head += pcm
+                    i = head.find(b"data")
+                    if i < 0:
+                        if len(head) > (1 << 20):
+                            raise RuntimeError("TTS 流头部异常")
+                        continue
+                    pcm = head[i + 8:]
+                    head = b""
+                    stripped = True
+                if pcm:
+                    yield pcm
+        if not stripped:
+            raise RuntimeError("TTS 流无音频数据")
+    finally:
+        if resp is not None:
+            resp.close()
+        # 不关 session：连接池留给下一句复用（见 _get_tts_session）
+
+
+async def _mp3_chunks(first: bytes, rest):
+    """PCM → lame(raw) → MP3 分块；边喂边取，避免 lame 攒满输出。"""
+    rate_khz = max(8, int(PROVIDERS["tts"].get("sample_rate", 24000)) // 1000)
+    proc = await asyncio.create_subprocess_exec(
+        "lame", "--quiet", "-r", "-s", str(rate_khz), "--bitwidth", "16",
+        "-m", "m", "-b", "48", "-", "-",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+
+    async def _feed():
+        try:
+            if first:
+                proc.stdin.write(first)
+                await proc.stdin.drain()
+            async for pcm in rest:
+                proc.stdin.write(pcm)
+                await proc.stdin.drain()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("TTS 流喂入中断: %s", exc)
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    feed = asyncio.create_task(_feed())
+    try:
+        while True:
+            chunk = await proc.stdout.read(4096)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        if not feed.done():
+            feed.cancel()
+        try:
+            await feed
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.wait()
+        err = await proc.stderr.read()
+        if err:
+            log.info("lame: %s", err[:160])
+
+
+@app.get("/tts/{name}")
+async def tts_stream_endpoint(name: str):
+    """流式 TTS 出口。首包预取一次：失败则同步回退落盘文件，设备不会白等。"""
+    tok = name[:-4] if name.endswith(".mp3") else name
+    item = _tts_streams.get(tok)          # 不 pop：设备重试/重播同一 URL 仍可用
+    if item is None:
+        raise HTTPException(status_code=404, detail="tts token not found")
+    text = item[1]
+    gen = _sse_pcm_chunks(text)
+    try:
+        first = await gen.__anext__()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("TTS 流式不可用，回退整段合成: %s", exc)
+        await gen.aclose()
+        url = await tts_synthesize_file(text)
+        return FileResponse(Path(CONFIG["static_dir"]) / Path(url).name)
+    log.info("TTS 流式开播 tok=%s text=%d字", tok, len(text))
+    return StreamingResponse(_mp3_chunks(first, gen), media_type="audio/mpeg")
+
+
 async def tts_synthesize(text: str) -> str:
-    """调百炼 SpeechSynthesizer → 存 static → 返回 /static/xxx.wav（照 AstrBot qwen_audio_tts 契约）。
+    """TTS 入口：默认返回流式 URL（/tts/<tok>.mp3），设备 GET 时才真正合成。"""
+    text = tts_shorten(text)
+    p = PROVIDERS["tts"]
+    if CONFIG.get("tts_stream", True) and p and p.get("format") == "wav":
+        tok = uuid.uuid4().hex[:12]
+        _tts_streams_prune()
+        _tts_streams[tok] = (time.time(), text)
+        return f"/tts/{tok}.mp3"
+    return await tts_synthesize_file(text)
+
+
+async def tts_synthesize_file(text: str) -> str:
+    """整段合成 → 存 static → 返回 /static/xxx.mp3（非流式 + 流式失败回退）。
 
     AstrBot 原实现要点：data(base64) 为空时必须回退到 audio.url 下载模式。
     """
@@ -269,8 +460,25 @@ async def tts_synthesize(text: str) -> str:
                 raise RuntimeError(f"TTS 非 WAV: {raw[:8]!r}")
             raw = normalize_wav(raw)
             fname = f"tts_{uuid.uuid4().hex[:12]}.{p['format']}"
-            Path(CONFIG["static_dir"], fname).write_bytes(raw)
-            return f"/static/{fname}"
+            wav_path = Path(CONFIG["static_dir"], fname)
+            wav_path.write_bytes(raw)
+            # 2026-11-11 降码率：WAV 24k/mono/16bit = 48 KB/s，高于设备侧单连接
+            #   下行上限（实测 24~34 KB/s，RTT 70ms + 25% 丢包），TTS 必卡。
+            #   转 48 kbps MP3 ≈ 6 KB/s，留 4 倍余量；转码失败回退 WAV 不阻断播报。
+            mp3_name = fname[:-4] + ".mp3"
+            mp3_path = Path(CONFIG["static_dir"], mp3_name)
+            try:
+                subprocess.run(
+                    ["lame", "--quiet", "-m", "m", "-b", "48", "--resample", "24",
+                     "-t", str(wav_path), str(mp3_path)],
+                    check=True, timeout=20, capture_output=True)
+                wav_path.unlink(missing_ok=True)
+                log.info("TTS 转码 MP3: %s -> %s (%d B)",
+                         fname, mp3_name, mp3_path.stat().st_size)
+                return f"/static/{mp3_name}"
+            except Exception as exc:  # noqa: BLE001
+                log.warning("TTS 转 MP3 失败，回退 WAV: %s", exc)
+                return f"/static/{fname}"
 
 
 MODE_MARK_RE = re.compile(
@@ -306,25 +514,69 @@ async def stt_transcribe(pcm: bytes, sample_rate: int = 16000) -> str:
     p = PROVIDERS["stt"]
     ep = f"{p['api_base']}/audio/transcriptions"
     wav = pcm16_to_wav(pcm, sample_rate)
-    data = aiohttp.FormData()
-    data.add_field("file", wav, filename="audio.wav", content_type="audio/wav")
-    data.add_field("model", p["model"])
     headers = {"Authorization": f"Bearer {p['api_key']}"}
     timeout = aiohttp.ClientTimeout(total=p["timeout"])
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(ep, data=data, headers=headers) as resp:
-            body = await resp.text()
-            if resp.status != 200:
-                raise RuntimeError(f"STT HTTP {resp.status}: {body[:200]}")
-            return (json.loads(body).get("text") or "").strip()
+    # 2026-11-11 SiliconFlow 的 /audio/transcriptions 实测会偶发 500（同一段
+    #   音频重试即 200），原先单次失败就把整轮对话判 asr_failed。这里对 5xx/429
+    #   做最多 3 次退避重试，4xx（参数/鉴权错）不重试直接抛。
+    last = "STT 未执行"
+    for attempt in range(3):
+        data = aiohttp.FormData()
+        data.add_field("file", wav, filename="audio.wav", content_type="audio/wav")
+        data.add_field("model", p["model"])
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(ep, data=data, headers=headers) as resp:
+                body = await resp.text()
+                if resp.status == 200:
+                    return (json.loads(body).get("text") or "").strip()
+                last = f"STT HTTP {resp.status}: {body[:200]}"
+                if resp.status < 500 and resp.status != 429:
+                    break
+        log.warning("STT 第 %d 次失败（%s），准备重试", attempt + 1, last)
+        await asyncio.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(last)
 
 
 # ---------------------------------------------------------------- AstrBot chat
+# ---------------------------------------------------------------- 按句流水
+# ★ 2026-11-11：整段 LLM 回复里，第一句往往 1~2 s 就吐完了，但老实现要等
+#   全文 + 整段 TTS 才开始出声。这里在 SSE 增量上切句，句子一到就合成下发，
+#   设备端用 TTS 播放队列保证"多段不互相打断"。
+_SENT_END = "。！？!?…\n"
+_SENT_SOFT = "，,；;：:、"
+
+
+def pop_sentences(buf: str) -> tuple[list[str], str]:
+    """从累积增量里切出可开播的句子；返回 (句子列表, 剩余尾巴)。
+
+    硬句末（。！？…）优先；太短的句子（"好。"）与下一句合并，避免一段语音
+    只有两个字、白白多付一次 HTTP+解码启动（每段约 0.3~0.5 s 静默）。
+    没有标点但已经很长时按软停顿（，、；）切，避免一句话憋到几十秒。
+    """
+    out: list[str] = []
+    start = 0
+    for i, ch in enumerate(buf):
+        if ch in _SENT_END:
+            seg = buf[start:i + 1]
+            if len(seg.strip()) >= 8:
+                out.append(seg)
+                start = i + 1
+    rest = buf[start:]
+    while len(rest) >= 40:
+        cut = max(rest.rfind(c, 0, 40) for c in _SENT_SOFT)
+        if cut <= 0:
+            cut = 39
+        out.append(rest[:cut + 1])
+        rest = rest[cut + 1:]
+    return out, rest
+
+
 async def astrbot_chat(session_id: str, text: str,
-                       media: list | None = None) -> str:
+                       media: list | None = None,
+                       on_sentence=None) -> str:
     """纯文字聊天（单段 plain）。media 同 astrbot_chat_segments。"""
     return await astrbot_chat_segments(
-        session_id, [{"type": "plain", "text": text}], media)
+        session_id, [{"type": "plain", "text": text}], media, on_sentence)
 
 
 async def astrbot_file_upload(path: Path) -> str:
@@ -349,7 +601,8 @@ async def astrbot_file_upload(path: Path) -> str:
 
 
 async def astrbot_chat_segments(session_id: str, segments: list,
-                                media: list | None = None) -> str:
+                                media: list | None = None,
+                                on_sentence=None) -> str:
     """调 AstrBot /api/v1/chat，SSE 流式拼接 plain 增量（无 complete 帧，以连接关闭收尾）。
 
     segments 用 AstrBot 的消息段数组：文字 {"type":"plain"}，图片
@@ -377,6 +630,9 @@ async def astrbot_chat_segments(session_id: str, segments: list,
     #   首次建索引超过 90 s（旧值），会先超时把好端端的一轮对话掐掉（F58）。
     timeout = aiohttp.ClientTimeout(total=150)
     pieces: list[str] = []
+    acc = ""            # 已收正文（用于识别 AstrBot 的"整段重播"事件）
+    dup_n = 0
+    sent_buf = ""       # 仅 on_sentence 用：尚未成句的尾巴
     reasoning_n = 0
     tool_n = 0
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -408,8 +664,22 @@ async def astrbot_chat_segments(session_id: str, segments: list,
                         tool_n += 1
                         continue
                     piece = evt.get("data") or ""
+                    # ★ 实测（2026-11-11）：一些回合在增量 delta 之后，还会再推
+                    #   一条"整段正文"的 plain（streaming=False，len 几十字）。
+                    #   老逻辑全靠 clean_reply_text 事后去重，所以看不出问题；
+                    #   但按句流水会把这整段**再念一遍**。这里按"以已收正文开头"
+                    #   识别并丢弃，从源头保证 pieces 只拼一份。
+                    if len(piece) >= 8 and acc.startswith(piece[:8]):
+                        dup_n += 1
+                        continue
                     pieces.append(piece)
+                    acc += piece
                     log.debug("AstrBot >> %s", piece[:60])
+                    if on_sentence is not None:
+                        sent_buf += piece
+                        sents, sent_buf = pop_sentences(sent_buf)
+                        for s in sents:
+                            await on_sentence(s)
                 elif evt.get("type") in ("image", "record"):
                     # data 形如 "[IMAGE]20261031201107556_33e6.png"（只有文件名）
                     raw = str(evt.get("data") or "")
@@ -419,6 +689,13 @@ async def astrbot_chat_segments(session_id: str, segments: list,
                         log.info("[%s] 云端 %s: %s", session_id, evt["type"], fname)
                 elif evt.get("type") == "error":
                     raise RuntimeError(f"AstrBot 流错误: {evt.get('data')}")
+    if on_sentence is not None and sent_buf.strip():
+        await on_sentence(sent_buf.strip())     # 收尾：没有句末标点的最后一句
+    # ★ 诊断：一眼看出 AstrBot 是"增量 delta"还是"增量 + 末尾整段快照"。
+    #   后者会让按句流水把同一段话念两遍（len(pieces) 之和 ≈ 正文两倍）。
+    log.info("[%s] AstrBot 流结束: %d 段, 共 %d 字, reasoning=%d tool=%d dup=%d",
+             session_id, len(pieces), sum(len(x) for x in pieces),
+             reasoning_n, tool_n, dup_n)
     if reasoning_n:
         log.info("[%s] 丢弃思维链事件 %d 条", session_id, reasoning_n)
     if tool_n:
@@ -441,7 +718,7 @@ async def send_media(ws: WebSocket, media: list | None) -> None:
     """
     if not media:
         return
-    host = ws.headers.get("host") or f"127.0.0.1:{CONFIG['port']}"
+    host = ws.headers.get("host") or f"120.76.230.17:{CONFIG['port']}"
     for kind, name in media:
         if kind != "image":
             continue
@@ -460,7 +737,13 @@ async def send_media(ws: WebSocket, media: list | None) -> None:
 
 # -------------------------------------------------------- 图片归一化（v0.8.1）
 # 设备端硬限制（cloud_media_service.h）：baseline JPEG、≤1M 像素、≤1200KB。
-CIMG_PIXEL_CAP = 1024 * 1024
+#
+# ★ 2026-11-10 下调 1024*1024 -> 320*240（实机反馈调优）：
+#   设备端头像框只有 288x200（pet_overlay.c，LV_IMAGE_ALIGN_CONTAIN），
+#   1024x1024 的图进来要每帧软件缩放 100 万像素 ⇒ 对话期卡顿。
+#   320*240=76800 像素：传输/解码/内存/渲染全降到 1/13，肉眼无差。
+#   ★ 修改此值后必须清掉 <stem>__n.jpg 缓存（下面的早退分支会复用旧尺寸文件）。
+CIMG_PIXEL_CAP = 320 * 240
 CIMG_BYTES_CAP = 1150 * 1024        # 留 50KB 余量（设备端 1200KB 硬闸）
 
 
@@ -480,14 +763,25 @@ def normalize_image(name: str) -> str | None:
         from PIL import Image
         with Image.open(src) as im:
             im.load()                  # GIF/WebP 动图取首帧
-            if (im.format == "JPEG" and not im.info.get("progressive")
-                    and im.width * im.height <= CIMG_PIXEL_CAP
-                    and src.stat().st_size <= CIMG_BYTES_CAP):
-                return src.name        # 本来就合规：不重编码，省 CPU
+            # ★ 2026-11-10 二轮：设备端硬件 JPEG 解码器要求宽高都是 8 的倍数
+            #   （实机日志 `jpeg.decoder: Picture sizes not divisible by 8 are
+            #    not supported`）。之前归一化输出 277x277 / 320x239，一批图解码
+            #   失败；而云端每轮回复是「先图片后 TTS」，解码失败与 TTS 起播重叠，
+            #   抢 CPU / 带宽。这里把早退条件和缩放目标都对齐到 8。
+            def _align8(v):
+                return max(8, (int(v) // 8) * 8)
             w, h = im.size
-            if w * h > CIMG_PIXEL_CAP:
-                scale = (CIMG_PIXEL_CAP / (w * h)) ** 0.5
-                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+            compliant = (w % 8 == 0 and h % 8 == 0
+                         and w * h <= CIMG_PIXEL_CAP
+                         and src.stat().st_size <= CIMG_BYTES_CAP)
+            if (im.format == "JPEG" and not im.info.get("progressive")
+                    and compliant):
+                return src.name        # 本来就合规：不重编码，省 CPU
+            if not compliant:
+                scale = min(1.0, (CIMG_PIXEL_CAP / (w * h)) ** 0.5)
+                nw, nh = _align8(w * scale), _align8(h * scale)
+                if (nw, nh) != (w, h):
+                    im = im.resize((nw, nh))
             if im.mode != "RGB":
                 im = im.convert("RGB")
             im.save(dst, "JPEG", quality=85, progressive=False)
@@ -702,11 +996,61 @@ async def handle_user_text(ws: WebSocket, session_id: str, text: str) -> None:
         return
 
     media: list = []
-    answer = await chat_with_retry(session_id, text, media=media)
+    # ★ 按句流水：LLM 一吐出完整句子就分配一个流式 TTS 令牌先下发，
+    #   不等整段回复。设备端 TTS 队列保证多段顺序播放、互不打断。
+    spoken = 0
+    speaking = False
+    said: list[str] = []        # 已下发的句子（兜底：上游重播时不再念第二遍）
+    shown = ""                  # ★ §40：已随 audio 帧下发的文字（设备起播才显示）
+
+    async def on_sentence(sent: str) -> None:
+        nonlocal spoken, speaking, shown
+        if not CONFIG["tts_enabled"] or not PROVIDERS["tts"]:
+            return
+        # 本轮刚点过歌 ⇒ 不再开口（TTS 一响会把音乐顶掉，同 P1 处理）
+        if time.time() - MUSIC_OK_AT.get(session_id, 0) < MUSIC_TTS_GUARD_S:
+            return
+        if spoken >= TTS_MAX_CHARS:          # 与"只念前 200 字"的老策略一致
+            return
+        clean = clean_reply_text(sent).strip()
+        if len(clean) < 2 or clean in said:
+            return
+        said.append(clean)
+        spoken += len(clean)
+        if not speaking:
+            speaking = True
+            await ws.send_text(json.dumps({"type": "emotion", "name": "speaking"},
+                                          ensure_ascii=False))
+        url = await tts_synthesize(clean)
+        # ★ 2026-11-12 §40：这一句的原文跟着 audio 帧一起下发。设备不立即显示，
+        #   而是把它跟这条 TTS 一起排队，等这句**真正起播**时才冒气泡 ⇒
+        #   文字与声音同一刻出现（旧做法是整段 text 等 LLM 写完才发，慢 4~5 s）。
+        await ws.send_text(json.dumps({"type": "audio", "url": url, "duration_ms": 0,
+                                       "text": clean},
+                                      ensure_ascii=False))
+        shown += clean
+        log.info("[%s] TTS 分句 %d字 -> %s", session_id, len(clean), url)
+
+    answer = await chat_with_retry(
+        session_id, text, media=media,
+        on_sentence=on_sentence if CONFIG.get("tts_pipeline", True) else None)
     if not answer:
         await ws.send_text(json.dumps(
             {"type": "error", "code": "empty_reply", "message": "大肥鱼没吭声，再说一遍？"},
             ensure_ascii=False))
+        return
+    if speaking:
+        # ★ §40：文字已经按句跟着音频走了，整段 reply_text 会再冒一个重复气泡。
+        #   这里只补"没念到"的尾巴（超过 200 字被截断、或短句被跳过），且必须
+        #   严格是 answer 的前缀延伸，对不上就宁可不补。
+        rest = answer[len(shown):] if answer.startswith(shown) else ""
+        rest = clean_reply_text(rest).strip()
+        if len(rest) >= 2:
+            await reply_text(ws, rest)
+            log.info("[%s] 补发未念尾巴 %d 字", session_id, len(rest))
+        await send_media(ws, media)
+        await ws.send_text(json.dumps({"type": "emotion", "name": "idle"}, ensure_ascii=False))
+        log.info("[%s] 按句流水完成，共 %d 字", session_id, spoken)
         return
     # ★ LLM 刚刚通过 pet_play_music 让设备起播 → 这句回复只出文字，
     #   否则 TTS 一响就把音乐顶掉（同 P1 的关键词快速路处理方式）。
@@ -719,18 +1063,19 @@ async def handle_user_text(ws: WebSocket, session_id: str, text: str) -> None:
 
 
 async def chat_with_retry(session_id: str, text: str, attempts: int = 2,
-                          media: list | None = None) -> str:
+                          media: list | None = None, on_sentence=None) -> str:
     """AstrBot 偶发被 workkit 插件重启（改配置→重启容器，约 20 s），
     表现为 Connection reset / TransferEncodingError。重试一次能救回大半。"""
     last: Exception | None = None
     for i in range(attempts):
         try:
-            return await astrbot_chat(session_id, text, media)
+            return await astrbot_chat(session_id, text, media, on_sentence)
         except Exception as exc:  # noqa: BLE001
             last = exc
             log.warning("[%s] AstrBot 第 %d/%d 次失败: %s", session_id, i + 1, attempts, exc)
             if i + 1 < attempts:
                 await asyncio.sleep(1.5)
+                on_sentence = None      # 重试时不再分句：避免同一句念两遍
     assert last is not None
     raise last
 
@@ -926,7 +1271,7 @@ async def upload_image(session_id: str, request: Request):
 
 # ---------------------------------------------------------------- 记忆：事件切片（S10 P3/P4）
 # 设备端"在线直推"的落点：raw body（audio/wav 或裸 PCM）→ ASR → 追加一行原始事件。
-# ★ 目录可用 PET_MEMORY_DIR 覆盖；不可写时退到 gateway 同级的 memory/（本地自测用）。
+# ★ 目录可用 PET_MEMORY_DIR 覆盖；不可写时退到 tools/diag/memory（本地自测用）。
 MEMORY_DIR = Path(os.environ.get("PET_MEMORY_DIR", "/opt/pet_memory"))
 try:
     (MEMORY_DIR / "raw").mkdir(parents=True, exist_ok=True)
@@ -1286,6 +1631,92 @@ async def device_caps(session_id: str = ""):
             "online_devices": list(SESSIONS.keys())}
 
 
+# ---------------------------------------------------------------- 小应用（LLM 生成 Lua）
+# 「一句话生成小应用」的云端半边：插件把 Lua 源码 POST 过来 → 这里落盘成
+# 设备可下载的 URL → 再下发 miniapp_install 让设备去拉。
+#
+# ★ 动作名必须是 miniapp_install 而不是 self.miniapp.install：
+#   固件 ai_action.c 的 act_from_mcp() 把 MCP 工具名规整成"去 self.、点换下划线"，
+#   网关这边要按规整后的短名下发，否则设备侧查表查不到。
+MINIAPP_DIR = Path(CONFIG["static_dir"]) / "miniapps"
+MINIAPP_DIR.mkdir(parents=True, exist_ok=True)
+MINIAPP_MAX_BYTES = 64 * 1024            # 与固件 MINIAPP_MAX_SOURCE_BYTES 对齐
+MINIAPP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+MINIAPP_VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,15}$")
+
+
+def _miniapp_base(request: Request) -> str:
+    """设备能访问到的绝对前缀：优先 config.public_base，其次退回请求头。"""
+    base = str(CONFIG.get("public_base") or "").strip()
+    if base:
+        return base.rstrip("/")
+    host = request.headers.get("host") or f"127.0.0.1:{CONFIG['port']}"
+    return f"http://{host}"
+
+
+def _miniapp_publish(payload: dict, base: str) -> dict:
+    """校验 + 落盘。返回设备 install 需要的四个字段（url/size/hash/version）。"""
+    app_id = str(payload.get("id") or "").strip()
+    version = str(payload.get("version") or "").strip() or "v1"
+    code = payload.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise HTTPException(status_code=400, detail="code 必填（Lua 源码）")
+    if not MINIAPP_ID_RE.match(app_id):
+        raise HTTPException(status_code=400,
+                            detail="id 只允许小写字母/数字/下划线/连字符，1-64 位")
+    if not MINIAPP_VER_RE.match(version):
+        raise HTTPException(status_code=400,
+                            detail="version 只允许字母/数字/./_/-，1-16 位")
+
+    raw = code.encode("utf-8")
+    if len(raw) > MINIAPP_MAX_BYTES:
+        raise HTTPException(status_code=413,
+                            detail=f"code 过大 {len(raw)} B（上限 {MINIAPP_MAX_BYTES} B）")
+
+    safe = f"{app_id}-{version}.lua"          # 两个值都过正则 ⇒ 不可能穿越
+    path = MINIAPP_DIR / safe
+    path.write_bytes(raw)
+    digest = hashlib.md5(raw).hexdigest()
+    url = f"{base}/static/miniapps/{safe}"
+    log.info("miniapp publish %s (%d B md5=%s)", safe, len(raw), digest)
+    return {"ok": True, "id": app_id, "version": version, "file": safe,
+            "size": len(raw), "hash": digest, "url": url}
+
+
+@app.post("/miniapp/publish")
+async def miniapp_publish(payload: dict, request: Request):
+    """只落盘、不安装：{"id","version","code"} → {"url","size","hash"}。
+
+    插件先 publish 拿到 URL，再自己决定什么时候 deploy（或塞进二维码），
+    也可以纯当静态托管用。
+    """
+    return _miniapp_publish(payload, _miniapp_base(request))
+
+
+@app.post("/miniapp/deploy")
+async def miniapp_deploy(payload: dict, request: Request):
+    """落盘 + 下发到设备：{"session_id","id","version","name","code"}。
+
+    name 是屏上标题，固件按 24 字节截断（中文 UTF-8 下约 8 个字）。
+    设备回执会带回 runtime_not_enabled / bad_hash 这类原因，插件原样转述。
+    """
+    sid = str(payload.get("session_id") or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session_id 必填")
+    pub = _miniapp_publish(payload, _miniapp_base(request))
+    name = str(payload.get("name") or pub["id"]).strip()[:24]
+    conn = SESSIONS.get(sid)
+    if not conn:
+        return {"ok": False, "reason": "device_offline", "published": pub}
+    res = await run_action(
+        sid, conn["ws"], "miniapp_install",
+        {"id": pub["id"], "version": pub["version"], "name": name,
+         "url": pub["url"], "size": pub["size"], "hash": pub["hash"]},
+        timeout=float(payload.get("timeout", 60)))
+    return {"ok": bool(res.get("ok")), "published": pub,
+            "data": res.get("data", ""), "timeout": bool(res.get("timeout"))}
+
+
 @app.get("/health")
 async def health():
     return {
@@ -1298,6 +1729,9 @@ async def health():
         "stt": bool(PROVIDERS["stt"]),
         "pending_actions": len(PENDING_ACTIONS),
         "version": "0.8.1",
+        # ★ §40：文字随 audio 帧下发（设备起播才显示）。部署后 curl /health
+        #   看到这个字段为 true，才能确认跑的是新版脚本（旧版没有该键）。
+        "tts_text_align": True,
     }
 
 

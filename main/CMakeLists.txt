@@ -29,6 +29,15 @@ idf_component_register(SRCS
                         "middleware/ai/ai_speaker.c"
                         "middleware/ai/ai_camera.c"
                         "middleware/ai/ai_device.c"
+                        ## ---- S12：云端下发 Lua 小应用（MCP 工具 + 运行时入口）----
+                        "middleware/ai/ai_miniapp.c"
+                        ## ---- S12 M1：Lua 运行时（VM / 20ms 节拍）+ 屏幕绑定 ----
+                        "middleware/miniapp/miniapp_runtime.c"
+                        "middleware/miniapp/miniapp_screen.c"
+                        ## ---- S12 M2-1：仓库（littlefs 目录化 + SD 导入源）----
+                        "middleware/miniapp/miniapp_store.c"
+                        ## ---- S12 M2-2：内置示例应用（源码嵌入 flash）----
+                        "middleware/miniapp/miniapp_builtin.c"
                         "middleware/ai/ai_action_endpoints.c"
                         "middleware/ai/ai_punch.c"
                         "middleware/ai/ai_action.c"
@@ -82,6 +91,9 @@ idf_component_register(SRCS
                         "ui/punch_watermark_ui.c"
                         "ui/page_splash.c"
                         "ui/page_main.c"
+                        ## ---- S12 A：小应用宿主页（场景渲染 + 长按退出）----
+                        "ui/page_miniapp.c"
+                        ## ---- S12 M2-1：小应用仓库（littlefs 目录化 / SD 导入）----
                         "ui/tab_record.c"
                         "ui/pet_overlay.c"
                         "ui/ui_binfont.c"
@@ -92,6 +104,8 @@ idf_component_register(SRCS
                         "ui/tab_files.c"
                         "ui/tab_music.c"
                         "ui/tab_sys_entry.c"
+                        ## ---- S12 B1：APPS tab（Lua 小应用区入口）----
+                        "ui/tab_apps.c"
                         "ui/overlay_wallpaper.c"
                         "ui/page_wifi.c"
                         "ui/page_rgb.c"
@@ -115,8 +129,14 @@ idf_component_register(SRCS
                                     "middleware/periph"
                                     "middleware/face_db"
                                     "middleware/camera"
+                                    "middleware/miniapp"
                       ## ---- §74：管理端单页 HTML 内嵌（符号 _binary_index_html_*）----
                       EMBED_FILES "web/index.html"
+                      ## ---- S12 M2-2：内置 Lua 示例（符号 _binary_<name>_lua_start）----
+                      EMBED_TXTFILES "miniapps/snake.lua"
+                                     "miniapps/g2048.lua"
+                                     "miniapps/breakout.lua"
+                                     "miniapps/probe.lua"
                       PRIV_REQUIRES esp_littlefs esp_wifi esp_event esp_netif nvs_flash esp_timer lwip
                                     ## ★ S9 桌宠：单一 WebSocket 长连接（ws_client.c）——
                                     ##   组件已在依赖树里（esp_websocket_client v1.8.0），这里只声明依赖
@@ -136,6 +156,8 @@ idf_component_register(SRCS
                                     ## ---- S5 M2/M3：MP3 播放 + 小智对话（组件名以拉取后为准）----
                                     esp_player esp_audio_render esp_extractor esp_audio_codec
                                     media_lib_sal gmf_core gmf_audio gmf_io
+                                    ## ---- S12 M1：Lua 5.4.4 VM（components/lua 本地组件）----
+                                    lua
                                     av_processor gmf_ai_audio esp-sr esp_xiaozhi esp-tls
                                     fatfs sdmmc
                                     ## ---- A2DP Source 移植：esp_bt_audio 自带 gmf_core/gmf_io/esp_audio_codec，

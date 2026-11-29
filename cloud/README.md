@@ -13,7 +13,8 @@ cloud/
 │   └── create_gateway_key.sh    在 AstrBot 面板上换 abk_ 密钥的辅助脚本
 ├── music_proxy/                 点歌音源代理（Docker，:8080；网易云 + 两个兜底源）
 ├── memory/                      S10 记忆工具：夜间抽取 / 保留期 / 查询 + systemd timer
-└── astrbot_plugin_pet_memory/   AstrBot 插件：长期记忆（设备侧工具注册见 pet_device）
+├── astrbot_plugin_pet_memory/   AstrBot 插件：长期记忆（设备侧工具注册见 pet_device）
+└── astrbot_plugin_pet_miniapp/  AstrBot 插件：一句话生成 Lua 小应用（网关 /miniapp/* 下发）
 ```
 
 ## 首次部署顺序

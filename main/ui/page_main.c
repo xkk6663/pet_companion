@@ -18,6 +18,7 @@
 #include "ui_theme.h"
 #include "ui_common.h"
 #include "tab_sys_entry.h"
+#include "tab_apps.h"
 #include "tab_record.h"
 #include "tab_camera.h"
 #include "tab_video.h"
@@ -38,6 +39,7 @@ static uint32_t   s_tab_vid_idx = 1;    /* VIDEO 页下标：建页时按实际�
 static uint32_t   s_tab_files_idx = 2;  /* FILES 页下标（S4 文件管理，同上） */
 static uint32_t   s_tab_music_idx = 3;  /* MUSIC 页下标（本地播放 / 蓝牙推流） */
 static uint32_t   s_tab_rec_idx = 4;    /* REC 页下标（录音 + 双麦可视化） */
+static uint32_t   s_tab_sys_idx = 5;    /* SYS 页下标（设置，用于 encoder 组绑定） */
 static lv_group_t *s_group_sys;
 
 /* ★★ 2026-11-20 屏保（SET 长按 ≥3 s）：
@@ -97,6 +99,7 @@ static void sync_tab_side_effects(void)
     bool files_act = (lv_tabview_get_tab_active(s_tabview) == s_tab_files_idx);
     bool music_act = (lv_tabview_get_tab_active(s_tabview) == s_tab_music_idx);
     bool rec_act   = (lv_tabview_get_tab_active(s_tabview) == s_tab_rec_idx);
+    tab_apps_set_active(lv_tabview_get_tab_active(s_tabview) == 0);
     tab_video_set_active(vid_act);
     tab_files_set_active(files_act);
     tab_music_set_active(music_act);
@@ -123,8 +126,11 @@ static lv_obj_t *main_create(lv_obj_t *parent)
     lv_obj_set_style_bg_color(s_tabview, COL_BG, 0);
     lv_obj_add_event_cb(s_tabview, tab_changed_event, LV_EVENT_VALUE_CHANGED, NULL);
 
-    lv_obj_t *tab_cam  = lv_tabview_add_tab(s_tabview, LV_SYMBOL_VIDEO"  CAM");
-    /* ★ S2-0：VIDEO 插在 CAM 之后 —— CAM 是"看/试"（RGB565 预览 + 模型），
+    /* ★ S12 B1：APPS 插到最前面 —— 主界面先给 "Lua 小应用区"，
+     *   对话仍走 pet_overlay 浮窗（SET）。后面各 tab 的下标全部用
+     *   "add 后立刻取 count-1"，插进来会自动跟随，不用手改常数。 */
+    lv_obj_t *tab_apps = lv_tabview_add_tab(s_tabview, LV_SYMBOL_EDIT"  APPS");
+    lv_obj_t *tab_cam  = lv_tabview_add_tab(s_tabview, LV_SYMBOL_VIDEO"  CAM");    /* ★ S2-0：VIDEO 插在 CAM 之后 —— CAM 是"看/试"（RGB565 预览 + 模型），
      *   VIDEO 是"采"（JPEG 1280x720 拍照/录像），语义相邻。
      * ★ S4：FILES（文件管理）插在 VIDEO 与 SYS 之间；SYS 是设置，天然垫底。
      * ★ 下标**紧跟 add 之后**取 count-1 —— 旧写法"加完全部再取 count-1"只因为
@@ -147,6 +153,7 @@ static lv_obj_t *main_create(lv_obj_t *parent)
     lv_obj_t *tab_rec  = lv_tabview_add_tab(s_tabview, LV_SYMBOL_AUDIO"  REC");
     s_tab_rec_idx = lv_tabview_get_tab_count(s_tabview) - 1;
     lv_obj_t *tab_sys  = lv_tabview_add_tab(s_tabview, LV_SYMBOL_SETTINGS"  SYS");
+    s_tab_sys_idx = lv_tabview_get_tab_count(s_tabview) - 1;
 
     /* Tab bar styling */
     s_tab_btns = lv_tabview_get_tab_btns(s_tabview);
@@ -173,6 +180,7 @@ static lv_obj_t *main_create(lv_obj_t *parent)
         lv_indev_set_group(indev, s_group_sys);
     }
 
+    tab_apps_create(tab_apps);
     tab_camera_build(tab_cam, NULL);
     tab_video_build(tab_vid, NULL);
     tab_files_build(tab_files, NULL);
@@ -200,6 +208,7 @@ static lv_obj_t *main_create(lv_obj_t *parent)
 
 static void main_destroy(lv_obj_t *page)
 {
+    tab_apps_destroy();
     tab_camera_destroy();
     tab_video_destroy();
     tab_files_destroy();
@@ -240,7 +249,7 @@ void page_main_refresh_group(void)
          *   所以刻意不给它们 case，落到 switch 外面保持上一个组的绑定。
          *   ★ 本分支仅在存在 ENCODER 输入设备时才会执行（触摸方案下 s_group_* 全为 NULL，
          *     整个 if 直接跳过），因此这次改动对当前硬件无影响，只是别留错。 */
-        if (tab == 5) {
+        if (tab == s_tab_sys_idx) {
             lv_group_add_obj(s_group_sys, s_tab_btns);
             lv_indev_set_group(indev, s_group_sys);
         }
@@ -254,8 +263,30 @@ const Page_t Page_Main = {
     .name = "Main",
 };
 
-void page_main_play_music(const char *path)
+void page_main_enable_screensaver_key(bool on)
 {
+    /* 小应用页盖在上面时先摘掉长按通道，避免 SET 长按既退小应用又拉屏保。 */
+    button_service_set_set_long_cb(on ? set_long_press_cb : NULL);
+}
+
+void page_main_suspend(bool on)
+{
+    /* 小应用页独占前台时，Main 页的 100 ms 屏保轮询没有意义，先停掉。
+     * 屏保页面本身（Page_Splash）不依赖这个 timer，摘掉不影响已开的屏保。 */
+    if (on) {
+        s_saver_req = false;
+        if (s_saver_timer) {
+            lv_timer_del(s_saver_timer);
+            s_saver_timer = NULL;
+            ESP_LOGI(TAG, "main suspended (saver timer paused)");
+        }
+    } else if (s_saver_timer == NULL) {
+        s_saver_timer = lv_timer_create(saver_tick_cb, 100, NULL);
+        ESP_LOGI(TAG, "main resumed (saver timer back)");
+    }
+}
+
+void page_main_play_music(const char *path){
     if (!s_tabview || !path || !path[0]) {
         return;
     }
@@ -264,4 +295,24 @@ void page_main_play_music(const char *path)
     lv_tabview_set_active(s_tabview, s_tab_music_idx, LV_ANIM_OFF);
     sync_tab_side_effects();          /* 手动切页不发 VALUE_CHANGED，这里补齐 */
     tab_music_play_path(path);
+}
+
+void page_main_select_tab(int idx)
+{
+    if (!s_tabview || idx < 0 || idx >= lv_tabview_get_tab_count(s_tabview)) {
+        return;
+    }
+    lv_tabview_set_active(s_tabview, idx, LV_ANIM_OFF);
+    sync_tab_side_effects();
+}
+
+/* 任意任务 → LVGL 线程：调试端点在 httpd 任务里调，不能直接碰 lv_tabview */
+static void tab_async_cb(void *arg)
+{
+    page_main_select_tab((int)(intptr_t)arg);
+}
+
+void page_main_request_tab(int idx)
+{
+    lv_async_call(tab_async_cb, (void *)(intptr_t)idx);
 }

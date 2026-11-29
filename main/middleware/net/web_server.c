@@ -58,9 +58,13 @@
 #include "middleware/net/web_action.h"       /* ★ P2：业务动作端点注册表（本文件不再认识业务） */
 #include "middleware/net/wifi_manager.h"            /* ★ S9 §3.5：/api/system/status */
 #include "middleware/periph/safe_reboot.h"          /* ★ S9 §3.5：/api/system/reboot */
+/* ★ S12 M2-2: /api/miniapp 系列自检端点 */
+#include "middleware/miniapp/miniapp_runtime.h"
+#include "middleware/miniapp/miniapp_store.h"
 #include "middleware/ai/xiaozhi_service.h"          /* ★ S9 §3.5：/api/media/play、状态 */
 #include "middleware/ai/ws_client.h"                /* ★ S9 §3.5：状态里的链路信息 */
 #include "ui/tab_video.h"                           /* ★ 远程监控：让出设备端相机（内部持 disp_lock） */
+#include "ui/page_main.h"                            /* /api/ui/tab：调试切页 */
 
 static const char *TAG = "WEB";
 
@@ -1265,7 +1269,7 @@ static esp_err_t handler_api_status(httpd_req_t *req)
 
     char body[640];
     snprintf(body, sizeof(body),
-             "{\"uptime_s\":%u,\"heap_internal\":%u,\"heap_psram\":%u,"
+             "{\"uptime_s\":%u,\"heap_internal\":%u,\"heap_int_largest\":%u,\"heap_psram\":%u,"
              "\"wifi\":{\"role\":\"%s\",\"connected\":%s,\"ip\":\"%s\","
              "\"rssi\":%d,\"ap_ssid\":\"%s\",\"sta_ssid\":\"%s\",\"clients\":%d},"
              "\"link\":{\"connected\":%s,\"session\":\"%s\",\"uri\":\"%s\"},"
@@ -1273,6 +1277,7 @@ static esp_err_t handler_api_status(httpd_req_t *req)
              "\"busy\":{\"punch\":%s,\"capture\":%d}}",
              (unsigned)(esp_timer_get_time() / 1000000),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              wifi_manager_get_role() == WIFI_ROLE_AP ? "AP" : "STA",
              wifi_manager_is_connected() ? "true" : "false",
@@ -1987,6 +1992,252 @@ const char *web_act_name(web_act_id_t id)
     return s_act_name[i];
 }
 
+/* ---------------------------------------------------------------------------
+ *  S12 M2-2：小应用管理器调试端点（网页/脚本自检用，不参与业务）
+ *    GET  /api/miniapp/list              → {"ok":1,"current":"..","n":N,"apps":[...]}
+ *    POST /api/miniapp/launch?id=xxx     → 从 littlefs 仓库离线启动
+ *    POST /api/miniapp/remove?id=xxx     → 删掉一个已装应用
+ *  ★ 只看仓库与运行时状态，不碰 Lua；launch 走 async，不阻塞 httpd。
+ * ------------------------------------------------------------------------- */
+static esp_err_t handler_api_miniapp_list(httpd_req_t *req)
+{
+    /* ★ 2026-11-29：原来在 httpd 任务栈上开了 mi_app_info_t[64]（136B×64≈8.7KB），
+     *   而 httpd 栈只有 8KB —— 必炸。改成堆上分配（PSRAM 优先）。 */
+    const int cap = 24;                       /* 列表只报前 24 个，够用且省内存 */
+    mi_app_info_t *apps = heap_caps_malloc(sizeof(mi_app_info_t) * cap,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (apps == NULL) {
+        apps = heap_caps_malloc(sizeof(mi_app_info_t) * cap, MALLOC_CAP_8BIT);
+    }
+    if (apps == NULL) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return send_json(req, "{\"error\":\"no_mem\"}");
+    }
+    int n = mi_store_scan(apps, cap);
+    if (n < 0) {
+        n = 0;
+    }
+    if (n > cap) {
+        n = cap;
+    }
+    const char *cur = miniapp_runtime_current_id();
+    char *buf = heap_caps_malloc(4096, MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        heap_caps_free(apps);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return send_json(req, "{\"error\":\"no_mem\"}");
+    }
+    size_t used = 0;
+    int st_keys = 0, st_touch = 0, snd_ok = 0, snd_fail = 0;
+    miniapp_input_stats(&st_keys, &st_touch);
+    miniapp_sound_stats(&snd_ok, &snd_fail);
+    used += (size_t)snprintf(buf + used, 4096 - used,
+                             "{\"ok\":1,\"n\":%d,\"current\":\"%.64s\",\"keys\":%d,\"touch\":%d,\"snd\":[%d,%d],\"apps\":[",
+                             n, (cur != NULL) ? cur : "", st_keys, st_touch, snd_ok, snd_fail);
+    for (int i = 0; i < n && used < 3800; i++) {
+        used += (size_t)snprintf(buf + used, 4096 - used,
+                                 "%s{\"id\":\"%.64s\",\"name\":\"%.32s\",\"v\":\"%.32s\",\"size\":%d%s}",
+                                 i ? "," : "", apps[i].id, apps[i].name, apps[i].version,
+                                 apps[i].size, apps[i].legacy ? ",\"legacy\":1" : "");
+    }
+    snprintf(buf + used, 4096 - used, "]}");
+    esp_err_t r = send_json(req, buf);
+    heap_caps_free(buf);
+    heap_caps_free(apps);
+    return r;
+}
+
+static esp_err_t handler_api_miniapp_launch(httpd_req_t *req)
+{
+    log_req(req, "miniapp/launch");
+    char q[96] = { 0 };
+    char id[68] = { 0 };
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "id", id, sizeof(id)) == ESP_OK) {
+        ESP_LOGI("WEB", "miniapp launch %s", id);
+        if (miniapp_runtime_launch_async(id) == ESP_OK) {
+            return send_json(req, "{\"ok\":1,\"launching\":1}");
+        }
+        return send_json(req, "{\"ok\":0,\"error\":\"runtime_busy\"}");
+    }
+    httpd_resp_set_status(req, "400 Bad Request");
+    return send_json(req, "{\"ok\":0,\"error\":\"id_required\"}");
+}
+
+/* ★ 自检用：往正在跑的小应用注入一个按键 / 触点（联调没有手按按键时用）。
+ *   GET /api/miniapp/key?k=0..3&e=0..4
+ *   GET /api/miniapp/touch?x=..&y=..&e=0..2          */
+static esp_err_t handler_api_miniapp_key(httpd_req_t *req)
+{
+    log_req(req, "miniapp/key");
+    char q[64] = { 0 };
+    char v[16] = { 0 };
+    int k = -1;
+    int e = 2;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "k", v, sizeof(v)) == ESP_OK) {
+            k = atoi(v);
+        }
+        if (httpd_query_key_value(q, "e", v, sizeof(v)) == ESP_OK) {
+            e = atoi(v);
+        }
+    }
+    if (k < 0 || k > 3) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"k_0..3\"}");
+    }
+    if (miniapp_runtime_current_id()[0] == '\0') {
+        return send_json(req, "{\"ok\":0,\"error\":\"no_app\"}");
+    }
+    miniapp_input_push(k, e);
+    int keys = 0, touches = 0;
+    miniapp_input_stats(&keys, &touches);
+    char body[96];
+    snprintf(body, sizeof(body), "{\"ok\":1,\"keys\":%d,\"touch\":%d}", keys, touches);
+    return send_json(req, body);
+}
+
+static esp_err_t handler_api_miniapp_touch(httpd_req_t *req)
+{
+    log_req(req, "miniapp/touch");
+    char q[96] = { 0 };
+    char v[16] = { 0 };
+    int x = 0, y = 0, e = 0;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "x", v, sizeof(v)) == ESP_OK) {
+            x = atoi(v);
+        }
+        if (httpd_query_key_value(q, "y", v, sizeof(v)) == ESP_OK) {
+            y = atoi(v);
+        }
+        if (httpd_query_key_value(q, "e", v, sizeof(v)) == ESP_OK) {
+            e = atoi(v);
+        }
+    }
+    if (x < 0 || x >= 800 || y < 0 || y >= 480 || e < 0 || e > 2) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"bad_point\"}");
+    }
+    miniapp_touch_push(x, y, e);
+    return send_json(req, "{\"ok\":1}");
+}
+
+static esp_err_t handler_api_miniapp_remove(httpd_req_t *req)
+{
+    log_req(req, "miniapp/remove");
+    char q[96] = { 0 };
+    char id[68] = { 0 };
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "id", id, sizeof(id)) == ESP_OK) {
+        const char *cur = miniapp_runtime_current_id();
+        if (cur != NULL && cur[0] != '\0' && strcmp(cur, id) == 0) {
+            return send_json(req, "{\"ok\":0,\"error\":\"running\"}");
+        }
+        bool ok = mi_store_remove(id);
+        return send_json(req, ok ? "{\"ok\":1}" : "{\"ok\":0,\"error\":\"remove_failed\"}");
+    }
+    httpd_resp_set_status(req, "400 Bad Request");
+    return send_json(req, "{\"ok\":0,\"error\":\"id_required\"}");
+}
+
+
+/* ★ 自检/调试：切 tab（0=APPS）——必须投到 LVGL 线程 */
+static esp_err_t handler_api_ui_tab(httpd_req_t *req)
+{
+    log_req(req, "ui/tab");
+    char q[64] = { 0 };
+    char v[8] = { 0 };
+    int i = -1;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "i", v, sizeof(v)) == ESP_OK) {
+        i = atoi(v);
+    }
+    if (i < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"bad_index\"}");
+    }
+    page_main_request_tab(i);
+    return send_json(req, "{\"ok\":1}");
+}
+
+
+/* ★ 自检：直接放一声（不等 Lua 事件）——验音效链路
+ *   GET /api/miniapp/sound?f=1200&ms=80 */
+static esp_err_t handler_api_miniapp_sound(httpd_req_t *req)
+{
+    log_req(req, "miniapp/sound");
+    char q[96] = { 0 };
+    char v[16] = { 0 };
+    int f = 880, ms = 80;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "f", v, sizeof(v)) == ESP_OK) {
+            f = atoi(v);
+        }
+        if (httpd_query_key_value(q, "ms", v, sizeof(v)) == ESP_OK) {
+            ms = atoi(v);
+        }
+    }
+    miniapp_sound_test(f, ms);
+    return send_json(req, "{\"ok\":1}");
+}
+
+
+/* ★ 自检 / 联调：直接把 Lua 源码 POST 进仓库并启动（不需要云端 URL）
+ *   POST /api/miniapp/install?id=foo&name=名字&version=v1   body = 纯 Lua 源码
+ *   用途：验证"生成规范 → 真机运行"，云端链路仍走 MCP miniapp_install。 */
+static esp_err_t handler_api_miniapp_install(httpd_req_t *req)
+{
+    log_req(req, "miniapp/install");
+    char q[160] = { 0 };
+    char id[68] = { 0 };
+    char ver[36] = { 0 };
+    char name[36] = { 0 };
+    char v[40] = { 0 };
+
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "id", id, sizeof(id));
+        httpd_query_key_value(q, "version", ver, sizeof(ver));
+        httpd_query_key_value(q, "name", v, sizeof(v));
+        /* 中文名字在 query 里是 URL 编码，这里只接受 ASCII 兜底；中文请用 body 头? 不支持 */
+        snprintf(name, sizeof(name), "%s", v);
+    }
+    int clen = (int)req->content_len;
+    if (id[0] == '\0' || clen <= 0 || clen > MI_APP_MAX_BYTES) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"need id and 1..65536 bytes body\"}");
+    }
+
+    uint8_t *src = heap_caps_malloc((size_t)clen + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (src == NULL) {
+        src = heap_caps_malloc((size_t)clen + 1, MALLOC_CAP_8BIT);
+    }
+    if (src == NULL) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return send_json(req, "{\"ok\":0,\"error\":\"no_mem\"}");
+    }
+    int got = 0;
+    while (got < clen) {
+        int n = httpd_req_recv(req, (char *)src + got, (size_t)(clen - got));
+        if (n <= 0) {
+            break;
+        }
+        got += n;
+    }
+    bool ok = false;
+    if (got == clen) {
+        ok = mi_store_save(id, ver[0] ? ver : "v1", name[0] ? name : id, "", src, clen);
+    }
+    heap_caps_free(src);
+    if (!ok) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"save_failed\"}");
+    }
+    if (miniapp_runtime_launch_async(id) != ESP_OK) {
+        return send_json(req, "{\"ok\":1,\"launched\":0}");
+    }
+    return send_json(req, "{\"ok\":1,\"launched\":1}");
+}
+
 static const httpd_uri_t s_uris[] = {
     { .uri = "/",                    .method = HTTP_GET,    .handler = handler_index,             .user_ctx = NULL },
     { .uri = "/api/companion/stats", .method = HTTP_GET,    .handler = handler_companion_stats,   .user_ctx = NULL },
@@ -2015,6 +2266,15 @@ static const httpd_uri_t s_uris[] = {
     /* ---- 2026-11-25 云端网关地址（NVS 持久化 + 热重连）---- */
     { .uri = "/api/system/gateway",  .method = HTTP_GET,    .handler = handler_api_gateway,      .user_ctx = NULL },
     { .uri = "/api/system/gateway",  .method = HTTP_POST,   .handler = handler_api_gateway,      .user_ctx = NULL },
+    /* ---- S12 M2-2：小应用管理（列表/离线启动/删除，自检用）---- */
+    { .uri = "/api/miniapp/list",    .method = HTTP_GET,    .handler = handler_api_miniapp_list,   .user_ctx = NULL },
+    { .uri = "/api/miniapp/launch",  .method = HTTP_POST,   .handler = handler_api_miniapp_launch, .user_ctx = NULL },
+    { .uri = "/api/miniapp/remove",  .method = HTTP_POST,   .handler = handler_api_miniapp_remove, .user_ctx = NULL },
+    { .uri = "/api/miniapp/install", .method = HTTP_POST,   .handler = handler_api_miniapp_install, .user_ctx = NULL },
+    { .uri = "/api/miniapp/key",     .method = HTTP_GET,    .handler = handler_api_miniapp_key,    .user_ctx = NULL },
+    { .uri = "/api/miniapp/touch",   .method = HTTP_GET,    .handler = handler_api_miniapp_touch,  .user_ctx = NULL },
+    { .uri = "/api/miniapp/sound",   .method = HTTP_GET,    .handler = handler_api_miniapp_sound,  .user_ctx = NULL },
+    { .uri = "/api/ui/tab",          .method = HTTP_GET,    .handler = handler_api_ui_tab,        .user_ctx = NULL },
 };
 
 /* ★ 独立推流实例只挂这一条：长连接任务与管理任务彻底分离。 */
@@ -2044,7 +2304,12 @@ esp_err_t web_server_init(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;                  /* 流式 handler + snprintf 需要 */
-    cfg.max_uri_handlers = 30;              /* 原 26 + recovery/clear + stream.mjpg 等余量 */
+    /* ★ 2026-11-29：槽位必须把"后注册的模块"也算进去。
+     *   实测 s_uris 26 条 + WEB_ACT 动态注册 6 条 = 32，超过原值 30 时
+     *   httpd_register_uri_handler 返回 ESP_ERR_HTTPD_HANDLERS_FULL，
+     *   被 ESP_ERROR_CHECK 直接 abort（表现为上电即 panic → 安全模式死循环）。
+     *   这里给足余量；下面的注册循环也不再 abort，只在日志里报错。 */
+    cfg.max_uri_handlers = 64;
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = 10;             /* 客户端停读时尽快释放单任务 httpd */
     cfg.keep_alive_enable = false;          /* 每个请求独立连接，避免半死 keep-alive 卡住服务 */
@@ -2062,9 +2327,17 @@ esp_err_t web_server_init(void)
         ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(e));
         return e;
     }
-    for (size_t i = 0; i < sizeof(s_uris) / sizeof(s_uris[0]); i++) {
-        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &s_uris[i]));
+    int uri_ok = 0;
+    const int uri_n = (int)(sizeof(s_uris) / sizeof(s_uris[0]));
+    for (int i = 0; i < uri_n; i++) {
+        esp_err_t re = httpd_register_uri_handler(server, &s_uris[i]);
+        if (re != ESP_OK) {
+            ESP_LOGE(TAG, "register %s failed: %s", s_uris[i].uri, esp_err_to_name(re));
+        } else {
+            uri_ok++;
+        }
     }
+    ESP_LOGI(TAG, "uri slots: %d/%d registered (cap=%d)", uri_ok, uri_n, (int)cfg.max_uri_handlers);
 
     /* ★ 2026-11-22：独立推流服务（:81）
      *   esp_http_server 每个实例一条任务，handler 不返回就饿死该实例的所有请求。

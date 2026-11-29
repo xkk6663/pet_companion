@@ -46,6 +46,14 @@ void pet_overlay_show(void);
 void pet_overlay_hide(void);
 bool pet_overlay_is_visible(void);
 
+/**
+ * 暂停/恢复浮窗自己的 50 ms 轮询定时器。
+ * 小应用页在前台时浮窗已 hide，但 timer 仍每 50 ms 醒一次（虽然会提前
+ * return，仍是纯浪费）；进小应用期间暂停、退出时恢复。
+ * ★ 只暂停"重绘轮询"：WS 事件照旧进队列，恢复后消费，不丢消息。
+ */
+void pet_overlay_set_suspend(bool on);
+
 /** 硬件按键入口（SET=开/关浮窗，MODE=按住说话） */
 void pet_overlay_key_feed(btn_id_t id, btn_evt_t evt);
 

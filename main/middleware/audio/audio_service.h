@@ -125,6 +125,25 @@ esp_err_t audio_service_ext_write(const void *pcm, size_t bytes);
 void audio_service_ext_release(void);
 
 /**
+ * @brief 独占租借期间"借用扬声器"写单声道 PCM（小应用音效用）。
+ *
+ * 小智 AFE 会长期 `ext_claim_exclusive()` 占着 spk，普通 ext_claim 永远 BUSY，
+ * 小应用就彻底没声音。本函数在 EXCLUSIVE 态下直接把 16k/mono 样本复制成
+ * 双声道写进那同一个 dev（当前 AFE 管线是 16k/2ch/16bit），不抢占、不 close。
+ * 仅在 EXCLUSIVE 时有效；STREAM/NONE 返回 ESP_ERR_INVALID_STATE。
+ */
+esp_err_t audio_service_ext_write_mono_duplex(const void *pcm, size_t bytes);
+
+/** @brief 播放器写一帧时上报（内部用来让音效在 TTS/音乐期间自动静音，避免插进人声） */
+void audio_service_ext_mark_output(void);
+
+/** @brief 最近 80ms 内扬声器是否在输出（音效据此避让） */
+bool audio_service_ext_output_active(void);
+
+/** @brief 当前是否处于 EXCLUSIVE 租借（小应用音效据此走 duplex 直写，避免每次 BUSY 日志） */
+bool audio_service_ext_is_exclusive(void);
+
+/**
  * @brief 独占租借：返回服务持有的底层 dev（mic 可为 NULL，视 BSP_CAPS_AUDIO_MIC）。
  *        成功后调用方 open/close 全权负责；失败返回 ESP_ERR_INVALID_STATE（忙）
  */
