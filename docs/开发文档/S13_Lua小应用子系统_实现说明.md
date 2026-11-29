@@ -39,7 +39,7 @@
 |---|---|
 | `main/middleware/miniapp/miniapp_runtime.c/.h` | 唯一的 Lua 任务、安装/启动/切换、输入与触摸环形缓冲、音效任务、VM 内存分配器 |
 | `main/middleware/miniapp/miniapp_screen.c/.h` | 双场景（pending/visible/draw）、图元与文本表、脏区 diff |
-| `main/middleware/miniapp/miniapp_store.c/.h` | littlefs 仓库：扫描/读取/原子写/删除/SD 导入，兼容 M1 平铺布局 |
+| `main/middleware/miniapp/miniapp_store.c/.h` | littlefs 仓库：扫描/读取/原子写/删除/SD 导入/SD 自动镜像与开机补装，兼容 M1 平铺布局 |
 | `main/middleware/miniapp/miniapp_builtin.c/.h` | 内置示例（snake/g2048/breakout/probe）开机异步装进仓库 |
 | `main/middleware/ai/ai_miniapp.c` | MCP 工具 `self.miniapp.install` 的薄封装 |
 | `main/ui/page_miniapp.c/.h` | 宿主页面：创建画布、触摸轮询、按键接管、退出 |
@@ -172,6 +172,27 @@ Content-Type: text/plain
 网关把 code 发布成 `http://<gateway>/static/miniapps/<id>-<ver>.lua`，算 size+MD5，
 再通过 WS 发 `miniapp_install` action；设备 `ai_miniapp.c` 下载校验后回调运行时。
 真机验证（2026-11-29）：`cloud_whack`（1874B）部署成功并自动启动，触摸可得分。
+
+### 8.4 SD 自动镜像 + 开机补装（2026-11-30）
+
+背景：`idf.py flash` 默认不动 storage，但补烧 `storage-flash` 会用 `build/storage.bin`
+整段覆盖 littlefs，运行时安装的云端小应用会全部丢失。因此仓库层加了两道保护：
+
+- `mi_store_save()` 成功落盘 littlefs 后，原子镜像一份到
+  `/sdcard/miniapps/backup/<id>.lua`（先写 `.tmp` 再 `rename`）；SD 未挂载时静默跳过。
+- `miniapp_builtin_sync_async()` 的启动任务在装完内置应用后等 3 s（等 SD 挂载），
+  调 `mi_store_restore_from_sd()` 扫描备份目录，**只补 littlefs 缺失的 id**，
+  已存在的版本不覆盖。
+- `mi_store_remove()` 同步删除 SD 镜像，否则删掉的应用下次开机会被 restore 复活。
+
+真机验证（2026-11-30）：
+1. 装 `sdtest` → 删 littlefs → 重启 → `/api/miniapp/list` 出现 `sdtest`，版本 `sd-backup`；
+2. `POST /api/miniapp/remove?id=sdtest` → 再重启 → 列表保持 4 个，确认 SD 镜像也被删。
+
+2026-11-30 历史应用恢复：从服务器 `/opt/pet_gateway/static/miniapps` 拉回
+`cloud_whack-1`、`cloud_catch-1`、`counter-v1`、`demo_clock-1`、`test_pipe-v1` 五个源码，
+前四个按原 id/版本重新 `deploy` 并运行验证，源码存 `recovered_miniapps/`。
+`test_pipe` 是部署自检，只保留源码未装回。
 
 ## 9. 调试端点速查
 

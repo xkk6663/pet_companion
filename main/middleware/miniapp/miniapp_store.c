@@ -4,7 +4,7 @@
 
 /**
  * @file miniapp_store.c
- * @brief S12 M2-1锛歀ua 灏忓簲鐢ㄤ粨搴撳疄鐜帮紙瑙佸ご鏂囦欢閲岀殑鐩綍甯冨眬璇存槑锛? */
+ * @brief S12 M2-1：Lua 小应用仓库实现（见头文件里的目录布局说明）。 */
 
 #include "miniapp_store.h"
 
@@ -23,7 +23,7 @@
 
 #define TAG "MI_STORE"
 
-/* ================= 灏忓伐鍏?================= */
+/* ================= 小工具 ================= */
 
 static void app_dir(const char *id, char *out, size_t cap)
 {
@@ -40,7 +40,7 @@ static void legacy_lua(const char *id, char *out, size_t cap)
     snprintf(out, cap, MI_STORE_ROOT "/%.64s.lua", id);
 }
 
-/* id 鍙厑璁?[a-z0-9_-]锛岄槻姝?../ 閫冮€?*/
+/* id 只允许 [a-z0-9_-]，防止 ../ 逃逸 */
 static bool id_ok(const char *id)
 {
     if (id == NULL || id[0] == '\0' || strlen(id) >= MI_APP_ID_MAX) {
@@ -57,6 +57,66 @@ static bool id_ok(const char *id)
     return true;
 }
 
+/* ================= SD 镜像（防 storage-flash 丢应用） ================= */
+
+/* 只 stat 挂载点，不尝试创建 "/sdcard"：没插卡时它不存在，创建会在内部 flash 上留垃圾。 */
+static bool sd_mounted(void)
+{
+    struct stat st;
+    return stat("/sdcard", &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void sd_backup_ensure_dir(void)
+{
+    mkdir(MI_STORE_SD_ROOT, 0777);
+    mkdir(MI_STORE_SD_BACKUP, 0777);
+}
+
+/* 把刚安装的源码原子镜像到 SD：先写 .tmp 再 rename，掉电不会留半个文件。
+ * SD 未挂载时静默跳过，不影响主流程。 */
+static void sd_backup_mirror(const char *id, const uint8_t *src, int len)
+{
+    if (!sd_mounted() || id == NULL || src == NULL || len <= 0) {
+        return;
+    }
+    sd_backup_ensure_dir();
+
+    char path[192], tmp[196];
+    snprintf(path, sizeof(path), MI_STORE_SD_BACKUP "/%.64s.lua", id);
+    snprintf(tmp, sizeof(tmp), "%.191s.tmp", path);
+
+    FILE *f = fopen(tmp, "wb");
+    if (f == NULL) {
+        ESP_LOGW(TAG, "sd mirror open %s failed", tmp);
+        return;
+    }
+    size_t wrote = fwrite(src, 1, (size_t)len, f);
+    fclose(f);
+    if (wrote != (size_t)len) {
+        unlink(tmp);
+        ESP_LOGW(TAG, "sd mirror short %u/%d", (unsigned)wrote, len);
+        return;
+    }
+    unlink(path);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        ESP_LOGW(TAG, "sd mirror rename -> %s failed", path);
+    }
+}
+
+/* 删除应用时同步删 SD 镜像，否则下次开机会被 restore 又补回来。 */
+static void sd_backup_unlink(const char *id)
+{
+    if (!sd_mounted() || id == NULL) {
+        return;
+    }
+    char path[192];
+    snprintf(path, sizeof(path), MI_STORE_SD_BACKUP "/%.64s.lua", id);
+    if (unlink(path) == 0) {
+        ESP_LOGI(TAG, "sd backup removed: %s", id);
+    }
+}
+
 static int file_size(const char *path)
 {
     struct stat st;
@@ -66,7 +126,7 @@ static int file_size(const char *path)
     return (int)st.st_size;
 }
 
-/* 鏋佺畝 JSON 鍙栧€硷細鎵?"key":"value"锛堝€奸噷涓嶅厑璁歌浆涔夛紝澶熺敤锛?*/
+/* 极简 JSON 取值：找 "key":"value"（值里不允许转义，够用） */
 static bool json_str(const char *buf, const char *key, char *out, size_t cap)
 {
     char pat[40];
@@ -132,7 +192,7 @@ int mi_store_scan(mi_app_info_t *out, int max)
             app_lua(de->d_name, lua, sizeof(lua));
             int sz = file_size(lua);
             if (sz < 0) {
-                continue;                    /* 绌虹洰褰?鍗婅鐘舵€佷笉绠?*/
+                continue;                    /* 空目录/半装状态不管 */
             }
             mi_app_info_t *a = &out[n];
             memset(a, 0, sizeof(*a));
@@ -160,7 +220,7 @@ int mi_store_scan(mi_app_info_t *out, int max)
             }
             n++;
         } else if (de->d_type == DT_REG) {
-            /* M1 鏃у竷灞€锛?id>.lua 骞抽摵 */
+            /* M1 旧布局：<id>.lua 平铺 */
             const char *dot = strrchr(de->d_name, '.');
             if (dot == NULL || strcmp(dot, ".lua") != 0) {
                 continue;
@@ -209,7 +269,7 @@ bool mi_store_exists(const char *id)
     return file_size(path) >= 0;
 }
 
-/* ================= 瀹夎 / 璇诲彇 / 鍒犻櫎 ================= */
+/* ================= 安装 / 读取 / 删除 ================= */
 
 int mi_store_size(const char *id)
 {
@@ -243,7 +303,7 @@ bool mi_store_save(const char *id, const char *version, const char *name,
     snprintf(bak, sizeof(bak), "%.171s.bak", lua);
     snprintf(tmp, sizeof(tmp), "%.171s.tmp", lua);
 
-    /* 鏃х増鏈暀涓€浠?.bak锛堝け璐ヤ笉褰卞搷瀹夎锛?*/
+    /* 旧版本留一份 .bak（失败不影响安装） */
     if (file_size(lua) >= 0) {
         unlink(bak);
         rename(lua, bak);
@@ -279,6 +339,7 @@ bool mi_store_save(const char *id, const char *version, const char *name,
 
     ESP_LOGI(TAG, "saved %s (%s v%s, %d B) -> %s", id, name != NULL ? name : id,
              version != NULL ? version : "1", len, lua);
+    sd_backup_mirror(id, src, len);
     return true;
 }
 
@@ -348,17 +409,18 @@ bool mi_store_remove(const char *id)
     if (unlink(lua) == 0) {
         any = true;
     }
+    sd_backup_unlink(id);
     ESP_LOGI(TAG, "removed %s (%s)", id, any ? "ok" : "nothing");
     return any;
 }
 
-/* ================= SD 瀵煎叆 ================= */
+/* ================= SD 导入 ================= */
 
 int mi_store_list_sd(char names[][64], int max)
 {
     DIR *d = opendir(MI_STORE_SD_ROOT);
     if (d == NULL) {
-        return 0;                        /* 娌℃彃鍗?娌＄洰褰曢兘绠楃┖锛屼笉鎶ラ敊 */
+        return 0;                        /* 没插卡/没目录都算空，不报错 */
     }
     int n = 0;
     struct dirent *de;
@@ -383,7 +445,7 @@ bool mi_store_import_from_sd(const char *file, char *errout, size_t errcap)
         return false;
     }
 
-    /* 鏂囦欢鍚?鈫?id锛堝幓 .lua锛屽彧鐣欏悎娉曞瓧绗︼級 */
+    /* 文件名 -> id（去 .lua，只留合法字符） */
     char id[MI_APP_ID_MAX];
     const char *dot = strrchr(file, '.');
     size_t idlen = dot != NULL ? (size_t)(dot - file) : strlen(file);
@@ -395,7 +457,7 @@ bool mi_store_import_from_sd(const char *file, char *errout, size_t errcap)
     id[idlen] = '\0';
     for (char *p = id; *p; p++) {
         if (*p >= 'A' && *p <= 'Z') {
-            *p = (char)(*p - 'A' + 'a');   /* 缁熶竴灏忓啓 */
+            *p = (char)(*p - 'A' + 'a');   /* 统一小写 */
         }
     }
     if (!id_ok(id)) {
@@ -444,4 +506,77 @@ bool mi_store_import_from_sd(const char *file, char *errout, size_t errcap)
         snprintf(errout, errcap, "save_fail");
     }
     return ok;
+}
+
+/* ================= SD 备份自动补装 ================= */
+
+int mi_store_restore_from_sd(void)
+{
+    if (!sd_mounted()) {
+        ESP_LOGI(TAG, "sd backup restore skipped (no /sdcard)");
+        return -1;
+    }
+    DIR *d = opendir(MI_STORE_SD_BACKUP);
+    if (d == NULL) {
+        return 0;                        /* 有卡但还没备份目录：正常空状态 */
+    }
+
+    int installed = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        size_t nl = strlen(name);
+        if (nl <= 4 || strcmp(name + nl - 4, ".lua") != 0) {
+            continue;
+        }
+        size_t idl = nl - 4;
+        if (idl == 0 || idl >= MI_APP_ID_MAX) {
+            continue;
+        }
+
+        char id[MI_APP_ID_MAX];
+        memcpy(id, name, idl);
+        id[idl] = '\0';
+        if (!id_ok(id)) {
+            continue;                    /* 非法文件名不进仓库 */
+        }
+        if (mi_store_exists(id)) {
+            continue;                    /* 已存在不覆盖，避免旧备份回滚新版本 */
+        }
+
+        char path[256];
+        snprintf(path, sizeof(path), MI_STORE_SD_BACKUP "/%s", name);
+        int len = file_size(path);
+        if (len <= 0 || len > MI_APP_MAX_BYTES) {
+            ESP_LOGW(TAG, "restore %s: bad size %d", id, len);
+            continue;
+        }
+
+        uint8_t *buf = heap_caps_malloc((size_t)len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf == NULL) {
+            ESP_LOGW(TAG, "restore %s: oom", id);
+            continue;
+        }
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) {
+            heap_caps_free(buf);
+            continue;
+        }
+        size_t got = fread(buf, 1, (size_t)len, f);
+        fclose(f);
+        if (got != (size_t)len) {
+            heap_caps_free(buf);
+            ESP_LOGW(TAG, "restore %s: short read %u/%d", id, (unsigned)got, len);
+            continue;
+        }
+
+        if (mi_store_save(id, "sd-backup", id, NULL, buf, len)) {
+            ESP_LOGI(TAG, "restored from SD backup: %s (%d B)", id, len);
+            installed++;
+        }
+        heap_caps_free(buf);
+    }
+    closedir(d);
+    ESP_LOGI(TAG, "sd backup restore done: new=%d", installed);
+    return installed;
 }

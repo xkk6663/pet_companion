@@ -65,6 +65,7 @@
 #include "middleware/ai/ws_client.h"                /* ★ S9 §3.5：状态里的链路信息 */
 #include "ui/tab_video.h"                           /* ★ 远程监控：让出设备端相机（内部持 disp_lock） */
 #include "ui/page_main.h"                            /* /api/ui/tab：调试切页 */
+#include "ui/overlay_manager.h"                      /* /api/ui/pet：调试开关桌宠面板 */
 
 static const char *TAG = "WEB";
 
@@ -2161,6 +2162,38 @@ static esp_err_t handler_api_ui_tab(httpd_req_t *req)
 }
 
 
+/* ★ 自检：开关桌宠面板（截图/远程调试用；等价按一下 SET）
+ *   GET /api/ui/pet?open=1 或 open=0 —— 必须投到 LVGL 线程 */
+static void pet_open_async(void *arg)
+{
+    (void)arg;
+    overlay_open(OVERLAY_PET);
+}
+
+static void pet_close_async(void *arg)
+{
+    (void)arg;
+    overlay_close(OVERLAY_PET);
+}
+
+static esp_err_t handler_api_ui_pet(httpd_req_t *req)
+{
+    log_req(req, "ui/pet");
+    char q[32] = { 0 };
+    char v[8] = { 0 };
+    int open = -1;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "open", v, sizeof(v)) == ESP_OK) {
+        open = atoi(v);
+    }
+    if (open != 0 && open != 1) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"open_required\"}");
+    }
+    lv_async_call(open ? pet_open_async : pet_close_async, NULL);
+    return send_json(req, "{\"ok\":1}");
+}
+
 /* ★ 自检：直接放一声（不等 Lua 事件）——验音效链路
  *   GET /api/miniapp/sound?f=1200&ms=80 */
 static esp_err_t handler_api_miniapp_sound(httpd_req_t *req)
@@ -2275,6 +2308,7 @@ static const httpd_uri_t s_uris[] = {
     { .uri = "/api/miniapp/touch",   .method = HTTP_GET,    .handler = handler_api_miniapp_touch,  .user_ctx = NULL },
     { .uri = "/api/miniapp/sound",   .method = HTTP_GET,    .handler = handler_api_miniapp_sound,  .user_ctx = NULL },
     { .uri = "/api/ui/tab",          .method = HTTP_GET,    .handler = handler_api_ui_tab,        .user_ctx = NULL },
+    { .uri = "/api/ui/pet",          .method = HTTP_GET,    .handler = handler_api_ui_pet,        .user_ctx = NULL },
 };
 
 /* ★ 独立推流实例只挂这一条：长连接任务与管理任务彻底分离。 */

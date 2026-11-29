@@ -461,6 +461,7 @@ cloud/                        云端侧全部代码（init/部署说明见 cloud
 
 tools/diag/                   设备侧联调：serial_watch / verify_pet_loop / screen_shot
 tools/layering/               分层护栏 layer_guard.py + 存量基线（CI 直接调用）
+recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，见目录 README）
 ```
 
 | 规模 | 数值 |
@@ -499,6 +500,7 @@ tools/layering/               分层护栏 layer_guard.py + 存量基线（CI �
 |---|---|
 | `tools/diag/serial_watch.py` | 串口日志观察，桌宠闭环联调 |
 | `tools/diag/verify_pet_loop.py` | 端到端验证：云端 push → WS → 设备日志 |
+| `tools/diag/screen_shot.py` | 局域网抓真实屏幕：`/api/display/shot` → BMP/JPG → PNG（支持 `--pet`，见 S15） |
 | `cloud/gateway/ws_gateway.py` | 云端网关（FastAPI），唯一入口 / 能力中继 / 媒体归一化 |
 | `cloud/gateway/deploy_gateway.sh` | 网关服务器侧一键部署（`config.json` 已存在则不覆盖，防冲掉线上 key） |
 | `cloud/music_proxy/` | 点歌音源代理（Docker） |
@@ -517,6 +519,9 @@ tools/layering/               分层护栏 layer_guard.py + 存量基线（CI �
 - [云端网关开发文档](docs/开发文档/S9_云端网关_开发文档.md) —— 接口契约、AstrBot 对接硬约束、插件开发
 - [通信接口规范 ICD](docs/开发文档/通信接口规范_ICD.md) —— 帧格式与字段级定义
 - [S10 陪伴体三层扩展](docs/开发文档/S10_陪伴体三层扩展_闸门_记忆与MCP资源.md) —— 闸门（VAD 事件切片）、记忆（append-only 事件流）与 MCP resources：P0/P3/P5/P6 已实施，P1/P2/P4 默认关闭待实机验收（工具见 [cloud/memory](cloud/memory/README.md)）
+- [S13 Lua 小应用子系统](docs/开发文档/S13_Lua小应用子系统_实现说明.md) —— 运行时/仓库/APPS 页、云端生成链路、SD 自动镜像与开机补装
+- [S14 大肥鱼对话浮窗（纯 C）](docs/开发文档/S14_大肥鱼对话浮窗_纯C改造说明.md) —— 状态胶囊、两行字幕流、字模层级、滑入淡入与 child0 踩坑
+- [S15 设备屏幕抓图与移植指南](docs/开发文档/S15_设备屏幕抓图_局域网调试与移植指南.md) —— framebuffer 直读、BMP 流式发送、局域网抓图、移植到其他项目
 - [工程规范](docs/工程规范/) —— 分层 / 命名 / 注释 / 代码风格 / 问题复盘
 - [开发文档](docs/开发文档/) —— 蓝牙 A2DP 移植、内存优化、点歌、人脸、AI 浮窗
 - [项目规划](docs/项目规划/) —— 需求文档、todolist、改动记录（§ 编号可追溯）

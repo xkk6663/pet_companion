@@ -119,6 +119,9 @@ idf_component_register(SRCS
                         "ui/fonts/lv_font_cn_20.c"
                         "ui/fonts/lv_font_cn_30.c"
                         "ui/fonts/lv_font_cn_45.c"
+                        ## ---- 桌宠浮窗专用小字模（S14）：标题 40 / 状态与心情 20 ----
+                        "ui/fonts/lv_font_pet_title_40.c"
+                        "ui/fonts/lv_font_pet_ui_20.c"
                       INCLUDE_DIRS "."
                                     "ui/ui_manager"
                                     "middleware"

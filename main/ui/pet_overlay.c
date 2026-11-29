@@ -6,30 +6,30 @@
 
 /**
  * @file pet_overlay.c
- * @brief 桌宠对话浮窗（S9 P6：去掉矢量鱼，改全宽流式对话）
+ * @brief 桌宠对话浮窗（借鉴小聆例程 home：角色舞台 + 分页字幕 + 对话流）
  *
  * 布局（内容区 776x456，坐标系相对 s_win 且已含 pad 12）：
  *
  * ┌──────────────────────────────────────────────┐
- * │ 大肥鱼                            在线   [X]  │  y 0..48
- * ├──────────────────────────────────────────────┤
- * │                                              │
- * │   对话流（全宽、可滚、一来一回）                │  y 54..330
- * │   ┌──────────────┐                           │
- * │   │ 大肥鱼：左卡片 │                           │
- * │   └──────────────┘                           │
- * │                  ┌──────────────┐            │
- * │                  │ 我：右青气泡   │            │
- * │                  └──────────────┘            │
- * ├──────────────────────────────────────────────┤
- * │ [打卡][拍照][点歌][换壁纸]                     │  y 340..392
+ * │ 大肥鱼 · 桌宠                   在线    [X]   │  y 0..52
+ * ├───────────────┬──────────────────────────────┤
+ * │               │  对话流（右列、可滚）          │
+ * │  角色舞台      │  ┌──────────────┐            │  y 58..332
+ * │  鲸鱼会呼吸    │  │ 大肥鱼：左卡片 │            │
+ * │  待命/在想/说话 │  └──────────────┘            │
+ * │  （表情载体）   │            ┌──────────────┐  │
+ * │               │            │ 我：右青气泡  │  │
+ * ├───────────────┴──────────────────────────────┤
+ * │ [打卡][拍照][点歌][换壁纸]（整宽）              │  y 340..392
  * ├──────────────────────────────────────────────┤
  * │ [   按住说话   ]  [ 打字 ]  [ 清屏 ]           │  y 400..456
  * └──────────────────────────────────────────────┘
  *
- * ★ 为什么删掉左侧那条矢量鱼：截图里它占了 288px（37% 宽度）却只是装饰，
- *   中文界面本来就窄，聊天区被压到 476px ⇒ 气泡频繁折行。现在聊天区
- *   **整宽 776px**，一屏能放下 4~5 轮对话。
+ * ★ 角色舞台 188px：借例程“屏幕中央有张脸”的信息结构，把表情/状态放左边，
+ *   右边留 578px 给对话。比早期 288px 的纯装饰鱼窄，气泡仍有 420px 上限。
+ * ★ 长回复按 2 行/页切开（`pet_page_split()`），一页吐完再开下一条 —— 就是例程
+ *   `subtitle_pagination` 的移植：优先在句号/问号处断；对话只留最近 8 条，
+ *   越旧越淡，视觉上像字幕往上滚。
  *
  * ★ chips 的真相源已改为**固件自己的 `TOOLS[]`**（`ai_action_tool_label()`），
  *   不再吃云端下发的 `command_table` —— 那份是第二份真相，固件加动作时它不会跟着变。
@@ -57,6 +57,7 @@
 #include "overlay_manager.h"
 #include "ui_theme.h"
 #include "ui_binfont.h"
+#include "pet_paging.h"                 /* 长回复分页（可 PC 单测，见 tools/） */
 #include "middleware/ai/xiaozhi_service.h"
 #include "middleware/ai/ai_action.h"
 #include "middleware/ai/cloud_media_service.h"
@@ -64,6 +65,9 @@
 #include "middleware/periph/led_service.h"   /* ★ MODE 键（非对话界面）切 RGB 开关 */
 
 LV_FONT_DECLARE(lv_font_cn_20);
+/* S14 专用小字模：标题 40 / 状态与心情 20（解决“28px 一路到底”没有层级的问题） */
+LV_FONT_DECLARE(lv_font_pet_title_40);
+LV_FONT_DECLARE(lv_font_pet_ui_20);
 
 static const char *TAG = "UI_PET";
 
@@ -82,7 +86,8 @@ static const char *TAG = "UI_PET";
 #define PET_LINE_MAX    240
 
 /* ---- 布局 ----
- * 纵向：顶栏 56 → 对话 58..332 → chips 340..392 → 按钮 400..456
+ * 纵向：顶栏 56 → 主体 58..332 → chips 340..392 → 按钮 400..456
+ * 横向：角色舞台 0..188 → 间隔 10 → 对话列 198..776（578 宽）
  * ★ chip 高必须 >= bin 字体 line_height(52)，否则中文字上下被裁
  *   （用户报的"按键里显示不全"）。52 恰好贴边，靠中心对齐兜住。 */
 #define TOPBAR_H    56
@@ -90,17 +95,22 @@ static const char *TAG = "UI_PET";
 #define BAR_Y       (PET_H - BAR_H)            /* 400 */
 #define CHIP_H      52
 #define CHIP_Y      (BAR_Y - 8 - CHIP_H)       /* 340 */
-#define CHAT_Y      (TOPBAR_H + 2)             /* 58  */
+#define STAGE_W     188
+#define STAGE_GAP   10
+#define STAGE_Y     (TOPBAR_H + 2)             /* 58  */
+#define CHAT_X      (STAGE_W + STAGE_GAP)      /* 198 */
+#define CHAT_W      (PET_W - CHAT_X)           /* 578 */
+#define CHAT_Y      STAGE_Y
 #define CHAT_H      (CHIP_Y - 8 - CHAT_Y)      /* 274 */
-#define CHAT_W      PET_W                      /* 776（整宽：鱼删了） */
+#define STAGE_H     CHAT_H
 
-/* 气泡：最大宽 = 聊天区 3/4，最长一行 30 个汉字左右，读起来不费劲 */
+/* 气泡：最大宽 = 聊天列 3/4，最长一行 15 个汉字左右，读起来不费劲 */
 #define CHAT_PAD    6
 #define MSG_MAXW    (((CHAT_W - 2 * CHAT_PAD) * 3) / 4)
-#define MSG_PADX    14
-#define MSG_PADY    7
-#define MSG_GAP     8
-#define MSG_MAX     30
+#define MSG_GAP     10
+/* 对话只留最近 8 条（“两行字幕往上滚”，旧条目降透明度，不无限堆） */
+#define MSG_MAX     8
+#define MSG_FADE_MS 220
 
 /* chips：槽位上限，实际个数由固件 TOOLS[] 决定（当前 4） */
 #define PET_CHIPS   6
@@ -118,7 +128,25 @@ typedef struct {
 /* ---- 控件 ---- */
 static lv_obj_t *s_win;
 static lv_obj_t *s_status;
-static lv_obj_t *s_mood;                     /* 顶栏心情词（emotion 的唯一落点） */
+static lv_obj_t *s_status_pill;               /* 顶栏状态胶囊（底色 + 呼吸点 + 文字） */
+static lv_obj_t *s_live_dot;                  /* 状态呼吸点：待命/在想/聆听/说话不同节奏 */
+static lv_obj_t *s_mood;                     /* 角色舞台里的心情词（emotion 落点） */
+
+/* 角色舞台：例程 home 的“屏幕中央有张脸”信息结构，这里收成左列 188px。
+ * 鲸鱼全部由 LVGL 图元拼（无贴图/无 emoji 字库），颜色跟 emotion 走。 */
+static lv_obj_t *s_stage;
+static lv_obj_t *s_char;                     /* 呼吸位移作用在这一层 */
+static lv_obj_t *s_char_body;
+static lv_obj_t *s_char_belly;
+static lv_obj_t *s_char_eye;
+static lv_obj_t *s_char_mouth;
+static lv_obj_t *s_char_tail_line;
+static lv_obj_t *s_spout[3];                 /* 说话时头顶喷的三颗气泡 */
+static lv_obj_t *s_think_dot[3];             /* 思考时头顶的三颗点 */
+static lv_obj_t *s_wave[5];                  /* 底部 5 根声波柱：聆听/在想/说话时起伏 */
+static lv_point_precise_t s_tail_pts[4];
+static int32_t  s_char_base_y;
+static uint8_t  s_mood_vis;                  /* 0 待命 / 1 在想 / 2 说话 */
 
 static lv_obj_t *s_chat;                     /* 对话流容器（可滚动） */
 static lv_obj_t *s_msg[MSG_MAX];             /* 气泡对象（满了删最旧） */
@@ -126,10 +154,15 @@ static int16_t   s_msg_dy[MSG_MAX];          /* 气泡高 + 间距 */
 static int       s_msg_n;
 static int32_t   s_chat_y;                   /* 下一个气泡的写入 y */
 
-/* 打字机：整段文字逐字吐出（云端一次性下发，观感做成流式） */
+/* 打字机：整段文字逐字吐出（云端一次性下发，观感做成流式）。
+ * 长回复按“2 行一页”切（见 pet_page_split）：一页吐完再开下一条，
+ * 配合“只留 8 条 + 旧条目降透明度”，视觉上就是字幕往上滚。 */
 static lv_obj_t *s_typing_bub, *s_typing_lb;
-static char      s_typing_full[PET_TEXT_MAX];
-static int       s_typing_pos;
+static char      s_typing_full[PET_TEXT_MAX];   /* 整轮回复原文 */
+static char      s_typing_page[PET_TEXT_MAX];   /* 当前页原文 */
+static char      s_typing_view[PET_TEXT_MAX];   /* 当前已吐出的前缀（给 label） */
+static int       s_typing_pos;                  /* 当前页已吐字节 */
+static int       s_page_start, s_page_end;      /* 当前页在 s_typing_full 里的范围 */
 static bool      s_typing_on;
 
 /* "正在想..." 占位（等 ASR/LLM 的那几秒必须让用户看见东西在动） */
@@ -182,6 +215,8 @@ static char          s_pending_text[PET_LINE_MAX];
 
 static bool s_prev_ptt_vis;
 static bool s_prev_chatting;
+static bool s_tts_playing;          /* XZ_EVT_TTS_STATE role=1/0：云端这轮是否在出声 */
+static char s_status_txt[24];       /* 上一次写进 s_status 的字，变化才落笔 */
 static lv_font_t *s_font_cjk;
 
 static uint32_t s_tick;
@@ -247,6 +282,8 @@ typedef enum {
     MSG_SYS,        /* 系统提示：居中灰字，无底 */
 } msg_role_t;
 
+static void mood_set(const char *name);   /* 定义在后面（角色舞台一节） */
+
 static const lv_font_t *pet_font(void)
 {
     return s_font_cjk ? s_font_cjk : &lv_font_cn_20;
@@ -279,8 +316,19 @@ static void chat_trim(void)
         return;
     }
     while (s_msg_n >= MSG_MAX) {
-        if (s_msg[0]) {
-            lv_obj_del(s_msg[0]);
+        lv_obj_t *old = s_msg[0];
+        if (old != NULL) {
+            /* ★ 被裁掉的可能正好是“正在想/正在吐字”那条：先摘指针，
+             *   否则后续 chat_think_end()/typing_tick() 会摸到已释放对象。 */
+            if (old == s_think_bub) {
+                s_think_bub = NULL;
+            }
+            if (old == s_typing_bub) {
+                s_typing_bub = NULL;
+                s_typing_lb = NULL;
+                s_typing_on = false;
+            }
+            lv_obj_del(old);
         }
         memmove(&s_msg[0], &s_msg[1], sizeof(s_msg[0]) * (MSG_MAX - 1));
         memmove(&s_msg_dy[0], &s_msg_dy[1], sizeof(s_msg_dy[0]) * (MSG_MAX - 1));
@@ -290,7 +338,49 @@ static void chat_trim(void)
     chat_relayout();
 }
 
-/* 加一条气泡。stream_out=true 时文字先留空，由 typing_tick() 逐字填。 */
+/* 旧消息按“离最新一条的距离”降透明度：最新 100%，越往上越淡。
+ * 这就是字幕上滚的视觉：视线永远落在最亮的那条，历史退到背景里。 */
+static lv_opa_t msg_opa_for(int age)
+{
+    static const uint8_t T[MSG_MAX] = { 255, 225, 190, 160, 132, 108, 88, 72 };
+    if (age < 0) {
+        age = 0;
+    }
+    if (age >= MSG_MAX) {
+        age = MSG_MAX - 1;
+    }
+    return (lv_opa_t)T[age];
+}
+
+static void anim_opa_cb(void *obj, int32_t v)
+{
+    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
+}
+
+static void msg_fade_in(lv_obj_t *obj, lv_opa_t to)
+{
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, obj);
+    lv_anim_set_values(&a, 0, to);
+    lv_anim_set_time(&a, MSG_FADE_MS);
+    lv_anim_set_exec_cb(&a, anim_opa_cb);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+static void chat_restyle(void)
+{
+    for (int i = 0; i < s_msg_n; i++) {
+        if (s_msg[i]) {
+            lv_obj_set_style_opa(s_msg[i], msg_opa_for(s_msg_n - 1 - i), 0);
+        }
+    }
+}
+
+/* 加一条消息。stream_out=true 时文字先留空，由 typing_tick() 逐字填。
+ * ★ S14 改成“字幕”样式：AI 透明底 + 左侧 3px 青条，我右对齐青色字，
+ *   系统提示居中灰字；不再是一条条实心气泡，长对话看起来像字幕流。 */
 static lv_obj_t *chat_add(msg_role_t role, const char *text, bool stream_out)
 {
     if (s_chat == NULL || text == NULL || text[0] == '\0') {
@@ -304,9 +394,6 @@ static lv_obj_t *chat_add(msg_role_t role, const char *text, bool stream_out)
     lv_point_t sz = { 0, 0 };
     lv_txt_get_size(&sz, text, f, 0, 0, maxw, LV_TEXT_FLAG_NONE);
 
-    int32_t padx = (role == MSG_SYS) ? 0 : MSG_PADX;
-    int32_t pady = (role == MSG_SYS) ? 0 : MSG_PADY;
-
     /* 第二遍：用"真实标签宽"重算高度（+3 是给末字留的舍入余量） */
     int32_t inner = sz.x + 3;
     if (inner > maxw) {
@@ -315,47 +402,59 @@ static lv_obj_t *chat_add(msg_role_t role, const char *text, bool stream_out)
     lv_point_t sz2 = { 0, 0 };
     lv_txt_get_size(&sz2, text, f, 0, 0, inner, LV_TEXT_FLAG_NONE);
 
-    int32_t bw = inner + 2 * padx;
+    int32_t padx = (role == MSG_SYS) ? 0 : ((role == MSG_AI) ? 14 : 8);
+    int32_t pady = (role == MSG_SYS) ? 0 : 4;
+    int32_t bw = inner + ((role == MSG_AI) ? 18 : ((role == MSG_ME) ? 12 : 0));
     int32_t bh = sz2.y + 2 * pady;
 
     lv_obj_t *bub = lv_obj_create(s_chat);
     lv_obj_set_size(bub, bw, bh);
     lv_obj_set_scrollable(bub, false);
     lv_obj_set_style_pad_all(bub, 0, 0);
-    lv_obj_set_style_radius(bub, 14, 0);
+    lv_obj_set_style_radius(bub, 10, 0);
     lv_obj_set_style_border_width(bub, 0, 0);
-    if (role == MSG_ME) {
-        lv_obj_set_style_bg_color(bub, COL_CYAN, 0);
-        lv_obj_set_style_bg_opa(bub, LV_OPA_COVER, 0);
-    } else if (role == MSG_AI) {
-        lv_obj_set_style_bg_color(bub, COL_CARD, 0);
-        lv_obj_set_style_bg_opa(bub, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(bub, COL_BORDER, 0);
-        lv_obj_set_style_border_width(bub, 1, 0);
-    } else {
-        lv_obj_set_style_bg_opa(bub, LV_OPA_TRANSP, 0);
-    }
+    lv_obj_set_style_bg_opa(bub, LV_OPA_TRANSP, 0);   /* 字幕：不要实心底 */
 
     int32_t x = (role == MSG_ME) ? (CHAT_W - CHAT_PAD - bw)
               : (role == MSG_SYS) ? ((CHAT_W - bw) / 2)
               : CHAT_PAD;
     lv_obj_set_pos(bub, x, s_chat_y);
 
+    /* ★ 文字 label 必须是第 0 个子对象：chat_think_tick()/typing_page_begin()
+     *   都用 lv_obj_get_child(bub, 0) 取它。v2 曾先建左侧青条，导致把青条
+     *   当 label 调 lv_label_set_text()，首条 AI 回复直接踩内存重启。 */
     lv_obj_t *lb = lv_label_create(bub);
     lv_obj_set_size(lb, inner, sz2.y);
     lv_label_set_long_mode(lb, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(lb, f, 0);
-    lv_obj_set_style_text_color(lb, (role == MSG_ME) ? COL_DARK
+    lv_obj_set_style_text_color(lb, (role == MSG_ME) ? COL_CYAN
                                  : (role == MSG_SYS) ? COL_SUBTEXT : COL_TEXT, 0);
     lv_obj_set_pos(lb, padx, pady);
     if (!stream_out) {
         lv_label_set_text(lb, text);
     }
 
+    /* AI：左侧细青条当“说话人”；我：右对齐，靠颜色区分。
+     * 青条最后建，保证 label 仍是 child 0。 */
+    if (role == MSG_AI) {
+        lv_obj_t *bar = lv_obj_create(bub);
+        lv_obj_set_size(bar, 3, bh - 8);
+        lv_obj_set_pos(bar, 0, 4);
+        lv_obj_set_style_radius(bar, 2, 0);
+        lv_obj_set_style_bg_color(bar, COL_CYAN, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_70, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_scrollable(bar, false);
+    }
+
     s_msg[s_msg_n] = bub;
     s_msg_dy[s_msg_n] = (int16_t)(bh + MSG_GAP);
     s_msg_n++;
     s_chat_y += bh + MSG_GAP;
+
+    /* 新条目 220ms 淡入；其余按年龄降透明度（历史退到背景） */
+    chat_restyle();
+    msg_fade_in(bub, msg_opa_for(0));
 
     chat_scroll_bottom();
     return bub;
@@ -377,6 +476,7 @@ static void chat_remove(lv_obj_t *bub)
         }
     }
     chat_relayout();
+    chat_restyle();
     chat_scroll_bottom();
 }
 
@@ -385,6 +485,7 @@ static void chat_think_begin(void)
     if (s_think_bub != NULL || s_chat == NULL) {
         return;
     }
+    mood_set("thinking");
     s_think_bub = chat_add(MSG_AI, "正在想...", false);
     s_think_tick = s_tick;
 }
@@ -397,6 +498,9 @@ static void chat_think_end(void)
     lv_obj_t *b = s_think_bub;
     s_think_bub = NULL;
     chat_remove(b);
+    if (!s_typing_on) {
+        mood_set("idle");
+    }
 }
 
 /* 点数动画：正在想 → 正在想. → 正在想.. → 正在想... */
@@ -426,33 +530,18 @@ static void chat_clear(void)
     s_typing_bub = NULL;
     s_typing_lb = NULL;
     s_typing_on = false;
+    s_page_start = 0;
+    s_page_end = 0;
+    s_typing_pos = 0;
+    mood_set("idle");
 }
 
 /* ============================================================
  *  打字机：整段文字逐字吐出（云端一次性下发，观感做成流式）
+ *  分页规则在 pet_paging.h（纯函数，PC 上可单测）
  * ============================================================ */
-static int utf8_next(const char *s, int pos)
-{
-    unsigned char c = (unsigned char)s[pos];
-    if (c == 0) {
-        return pos;
-    }
-    int len = 1;
-    if ((c & 0xE0) == 0xC0) {
-        len = 2;
-    } else if ((c & 0xF0) == 0xE0) {
-        len = 3;
-    } else if ((c & 0xF8) == 0xF0) {
-        len = 4;
-    }
-    int i = 1;
-    while (i < len && s[pos + i] != '\0') {
-        i++;
-    }
-    return pos + i;
-}
-
-/* 立刻把上一条补完整（新消息到达时，别让它半句卡着） */
+/* 立刻把当前页补完整（新消息到达时，别让它半句卡着）。
+ * 分页后的剩余页不追补 —— 新消息已经抢了话，追着吐旧页只会更乱。 */
 static void typing_flush(void)
 {
     if (!s_typing_on) {
@@ -460,22 +549,59 @@ static void typing_flush(void)
     }
     s_typing_on = false;
     if (s_typing_lb) {
-        lv_label_set_text(s_typing_lb, s_typing_full);
+        lv_label_set_text(s_typing_lb, s_typing_page);
     }
     s_typing_bub = NULL;
     s_typing_lb = NULL;
 }
 
-/* 大肥鱼说话：开一条气泡，之后按节奏吐字 */
+/* 开下一页：切出 page、建气泡（尺寸按整页文本算，label 先空着）、重置游标。
+ * 返回 false 表示没有内容或建控件失败。 */
+static bool typing_page_begin(void)
+{
+    int n = (int)strlen(s_typing_full);
+    if (s_page_start >= n) {
+        return false;
+    }
+    s_page_end = pet_page_split(s_typing_full, s_page_start);
+    int len = s_page_end - s_page_start;
+    if (len <= 0) {
+        return false;
+    }
+    if (len >= (int)sizeof(s_typing_page)) {
+        len = (int)sizeof(s_typing_page) - 1;
+        while (len > 0 && ((unsigned char)s_typing_full[s_page_start + len] & 0xC0) == 0x80) {
+            len--;
+        }
+        s_page_end = s_page_start + len;
+    }
+    memcpy(s_typing_page, s_typing_full + s_page_start, len);
+    s_typing_page[len] = '\0';
+    s_typing_pos = 0;
+
+    lv_obj_t *bub = chat_add(MSG_AI, s_typing_page, true);
+    if (bub == NULL) {
+        return false;
+    }
+    s_typing_bub = bub;
+    s_typing_lb = lv_obj_get_child(bub, 0);
+    s_typing_on = (s_typing_lb != NULL);
+    if (s_typing_on) {
+        lv_label_set_text(s_typing_lb, "");
+    }
+    return s_typing_on;
+}
+
+/* 大肥鱼说话：开第一条气泡，之后按节奏吐字；一页吐完自动开下一页 */
 static void chat_say_stream(const char *text)
 {
-    typing_flush();
-    chat_think_end();
-
-    lv_obj_t *bub = chat_add(MSG_AI, text, true);
-    if (bub == NULL) {
+    if (text == NULL || text[0] == '\0') {
         return;
     }
+    typing_flush();
+    chat_think_end();
+    mood_set("speaking");
+
     /* ★ 有界拷贝，不用 snprintf("%s")：源串长度编译期未知，且此处上限
      *   （PET_TEXT_MAX+32，见 evt_drain 的 clean）本来就比目标大，
      *   -Wformat-truncation 会直接判死（本工程 -Werror）。截断点回退到
@@ -489,14 +615,14 @@ static void chat_say_stream(const char *text)
     }
     memcpy(s_typing_full, text, tl);
     s_typing_full[tl] = '\0';
+    s_page_start = 0;
+    s_page_end = 0;
     s_typing_pos = 0;
-    s_typing_bub = bub;
-    s_typing_lb = lv_obj_get_child(bub, 0);
-    s_typing_on = (s_typing_lb != NULL);
-    if (!s_typing_on) {
-        return;
+    if (!typing_page_begin()) {
+        s_typing_on = false;
+        s_typing_bub = NULL;
+        s_typing_lb = NULL;
     }
-    lv_label_set_text(s_typing_lb, "");
 }
 
 static void typing_tick(void)
@@ -504,25 +630,37 @@ static void typing_tick(void)
     if (!s_typing_on || s_typing_lb == NULL) {
         return;
     }
-    int len = (int)strlen(s_typing_full);
-    if (s_typing_pos >= len) {
+    int plen = s_page_end - s_page_start;
+    if (s_typing_pos >= plen) {
+        /* 当前页已完整；还有后文就接着开下一页，否则这一轮结束 */
+        lv_label_set_text(s_typing_lb, s_typing_page);
+        int total = (int)strlen(s_typing_full);
+        if (s_page_end < total) {
+            s_page_start = s_page_end;
+            if (typing_page_begin()) {
+                chat_scroll_bottom();
+                return;
+            }
+        }
         s_typing_on = false;
         s_typing_bub = NULL;
         s_typing_lb = NULL;
+        mood_set("idle");
         return;
     }
 
-    /* 长文本一次多吐几个字：50 ms/字 对 200 字要 10 s，太磨人 */
-    int remain = len - s_typing_pos;
+    /* 长页一次多吐几个字：50 ms/字 对 200 字要 10 s，太磨人 */
+    int remain = plen - s_typing_pos;
     int step = (remain > 300) ? 6 : (remain > 150) ? 4 : (remain > 60) ? 2 : 1;
-    while (step-- > 0 && s_typing_pos < len) {
-        s_typing_pos = utf8_next(s_typing_full, s_typing_pos);
+    while (step-- > 0 && s_typing_pos < plen) {
+        s_typing_pos = pet_utf8_next(s_typing_page, s_typing_pos);
     }
 
-    char save = s_typing_full[s_typing_pos];
-    s_typing_full[s_typing_pos] = '\0';
-    lv_label_set_text(s_typing_lb, s_typing_full);
-    s_typing_full[s_typing_pos] = save;
+    /* 只把"本页已吐出的前缀"交给 label，不动 page 原文 */
+    int vlen = s_typing_pos < plen ? s_typing_pos : plen;
+    memcpy(s_typing_view, s_typing_page, vlen);
+    s_typing_view[vlen] = '\0';
+    lv_label_set_text(s_typing_lb, s_typing_view);
 }
 
 /* 系统提示（灰字居中小条） */
@@ -538,10 +676,10 @@ static void chat_sys(const char *text)
 /* ============================================================
  *  图片卡 / 相机取景卡
  * ============================================================ */
-/* 云端 emotion 名 → 中文心情词。
- * ★ 删掉矢量鱼之后表情没有载体了，但云端仍在发 speaking/idle/thinking
- *   （网关每个回复都发）。放一个顶栏小标记，至少让"她在说话/在想"看得见，
- *   也不用把鱼请回来。未知名字**不显示**，避免英文原样丢屏上。 */
+/* 云端 emotion 名 → 中文心情词 + 舞台配色。
+ * 表情载体从"删掉的那条鱼"挪到左列角色舞台：情绪名只改鲸鱼颜色，
+ * 三态（待命/在想/说话）看 mood_vis，骨架不跟着情绪变。
+ * 未知名字**不显示**，避免英文原样丢屏上。 */
 static const char *mood_zh(const char *name)
 {
     static const struct { const char *k, *v; uint32_t c; } M[] = {
@@ -565,7 +703,23 @@ static const char *mood_zh(const char *name)
     }
     for (size_t i = 0; i < sizeof(M) / sizeof(M[0]); i++) {
         if (strcmp(M[i].k, name) == 0) {
-            lv_obj_set_style_text_color(s_mood, lv_color_hex(M[i].c), 0);
+            lv_color_t c = lv_color_hex(M[i].c);
+            if (s_mood) {
+                lv_obj_set_style_text_color(s_mood, c, 0);
+            }
+            if (s_char_body) {
+                lv_obj_set_style_bg_color(s_char_body, c, 0);
+            }
+            if (s_char_belly) {
+                lv_obj_set_style_bg_color(s_char_belly, c, 0);
+            }
+            if (s_char_tail_line) {
+                lv_obj_set_style_line_color(s_char_tail_line, c, 0);
+            }
+            /* 三态：thinking→头顶点，speaking→喷气泡+张嘴，其余→待命。
+             * 情绪名再多也只改颜色，不改骨架，避免每种情绪都要一套图。 */
+            s_mood_vis = (strcmp(name, "thinking") == 0) ? 1
+                       : (strcmp(name, "speaking") == 0) ? 2 : 0;
             return M[i].v;
         }
     }
@@ -584,13 +738,239 @@ static void mood_set(const char *name)
     lv_label_set_text(s_mood, zh);
 }
 
-static void mood_init(lv_obj_t *parent)
+/* ---- 角色舞台（例程 home 的“脸”收成左列）---- */
+/* 舞台柔光：两层低透明度圆叠出“聚光”感（LVGL 无径向渐变样式，用同心圆近似）。
+ * 必须画在 s_stage 之前 ⇒ 躲在卡片后面，只在边缘露出一圈。 */
+static void glow_build(lv_obj_t *parent)
 {
-    s_mood = lv_label_create(parent);
-    lv_label_set_text_static(s_mood, "");
+    static const struct { int32_t sz, x, y; uint8_t opa; } G[] = {
+        { 240, 0, 72, 14 },    /* 大圈 5.5%：铺一圈冷光 */
+        { 160, 12, 112, 26 },  /* 小圈 10%：靠近鲸鱼，形成中心亮 */
+    };
+    for (size_t i = 0; i < sizeof(G) / sizeof(G[0]); i++) {
+        lv_obj_t *g = lv_obj_create(parent);
+        lv_obj_set_size(g, G[i].sz, G[i].sz);
+        lv_obj_set_pos(g, G[i].x, G[i].y);
+        lv_obj_set_style_radius(g, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(g, COL_CYAN, 0);
+        lv_obj_set_style_bg_opa(g, (lv_opa_t)G[i].opa, 0);
+        lv_obj_set_style_border_width(g, 0, 0);
+        lv_obj_set_style_pad_all(g, 0, 0);
+        lv_obj_set_scrollable(g, false);
+        lv_obj_set_clickable(g, false);
+    }
+}
+
+static void stage_build(lv_obj_t *parent)
+{
+    s_stage = lv_obj_create(parent);
+    lv_obj_set_pos(s_stage, 0, STAGE_Y);
+    lv_obj_set_size(s_stage, STAGE_W, STAGE_H);
+    lv_obj_set_scrollable(s_stage, false);
+    lv_obj_set_style_pad_all(s_stage, 0, 0);
+    lv_obj_set_style_radius(s_stage, 18, 0);
+    /* 卡片做成上亮下暗的竖向渐变，比一整块纯色更有体积 */
+    lv_obj_set_style_bg_color(s_stage, COL_CARD, 0);
+    lv_obj_set_style_bg_grad_color(s_stage, lv_color_hex(0x142A46), 0);
+    lv_obj_set_style_bg_grad_dir(s_stage, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(s_stage, LV_OPA_60, 0);
+    lv_obj_set_style_border_color(s_stage, COL_BORDER, 0);
+    lv_obj_set_style_border_width(s_stage, 1, 0);
+    lv_obj_set_style_border_opa(s_stage, LV_OPA_60, 0);
+
+    /* 顶部 2px 高光：给卡片一道“被打亮”的边 */
+    lv_obj_t *top_hl = lv_obj_create(s_stage);
+    lv_obj_set_size(top_hl, 156, 2);
+    lv_obj_set_pos(top_hl, 16, 10);
+    lv_obj_set_style_radius(top_hl, 1, 0);
+    lv_obj_set_style_bg_color(top_hl, COL_CYAN, 0);
+    lv_obj_set_style_bg_opa(top_hl, LV_OPA_30, 0);
+    lv_obj_set_style_border_width(top_hl, 0, 0);
+    lv_obj_set_scrollable(top_hl, false);
+    lv_obj_set_clickable(top_hl, false);
+
+    s_char = lv_obj_create(s_stage);
+    lv_obj_set_size(s_char, STAGE_W, 168);
+    lv_obj_set_pos(s_char, 0, 18);
+    lv_obj_set_scrollable(s_char, false);
+    lv_obj_set_style_bg_opa(s_char, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_char, 0, 0);
+    lv_obj_set_style_pad_all(s_char, 0, 0);
+    s_char_base_y = 18;
+
+    /* 身体（椭圆）+ 腹部浅色 + 尾鳍（折线）+ 眼睛 + 嘴 + 腮红 */
+    s_char_body = lv_obj_create(s_char);
+    lv_obj_set_size(s_char_body, 112, 66);
+    lv_obj_set_pos(s_char_body, 26, 50);
+    lv_obj_set_style_radius(s_char_body, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_char_body, COL_CYAN, 0);
+    lv_obj_set_style_bg_opa(s_char_body, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_char_body, 0, 0);
+
+    s_char_belly = lv_obj_create(s_char);
+    lv_obj_set_size(s_char_belly, 88, 28);
+    lv_obj_set_pos(s_char_belly, 38, 78);
+    lv_obj_set_style_radius(s_char_belly, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_char_belly, COL_CYAN, 0);
+    lv_obj_set_style_bg_opa(s_char_belly, LV_OPA_30, 0);
+    lv_obj_set_style_border_width(s_char_belly, 0, 0);
+
+    s_tail_pts[0] = (lv_point_precise_t){ 142, 82 };
+    s_tail_pts[1] = (lv_point_precise_t){ 172, 56 };
+    s_tail_pts[2] = (lv_point_precise_t){ 172, 108 };
+    s_tail_pts[3] = (lv_point_precise_t){ 142, 82 };
+    s_char_tail_line = lv_line_create(s_char);
+    lv_line_set_points(s_char_tail_line, s_tail_pts, 4);
+    lv_obj_set_style_line_color(s_char_tail_line, COL_CYAN, 0);
+    lv_obj_set_style_line_width(s_char_tail_line, 7, 0);
+    lv_obj_set_style_line_rounded(s_char_tail_line, true, 0);
+
+    s_char_eye = lv_obj_create(s_char);
+    lv_obj_set_size(s_char_eye, 9, 9);
+    lv_obj_set_pos(s_char_eye, 112, 68);
+    lv_obj_set_style_radius(s_char_eye, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_char_eye, COL_DARK, 0);
+    lv_obj_set_style_bg_opa(s_char_eye, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_char_eye, 0, 0);
+
+    lv_obj_t *hl = lv_obj_create(s_char);
+    lv_obj_set_size(hl, 3, 3);
+    lv_obj_set_pos(hl, 115, 70);
+    lv_obj_set_style_radius(hl, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(hl, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(hl, LV_OPA_80, 0);
+    lv_obj_set_style_border_width(hl, 0, 0);
+
+    s_char_mouth = lv_obj_create(s_char);
+    lv_obj_set_size(s_char_mouth, 14, 6);
+    lv_obj_set_pos(s_char_mouth, 104, 92);
+    lv_obj_set_style_radius(s_char_mouth, 3, 0);
+    lv_obj_set_style_bg_color(s_char_mouth, COL_DARK, 0);
+    lv_obj_set_style_bg_opa(s_char_mouth, LV_OPA_80, 0);
+    lv_obj_set_style_border_width(s_char_mouth, 0, 0);
+    lv_obj_set_hidden(s_char_mouth, true);
+
+    lv_obj_t *cheek = lv_obj_create(s_char);
+    lv_obj_set_size(cheek, 14, 7);
+    lv_obj_set_pos(cheek, 86, 88);
+    lv_obj_set_style_radius(cheek, 4, 0);
+    lv_obj_set_style_bg_color(cheek, lv_color_hex(0xF472B6), 0);
+    lv_obj_set_style_bg_opa(cheek, LV_OPA_30, 0);
+    lv_obj_set_style_border_width(cheek, 0, 0);
+
+    /* 说话：头顶喷泡；思考：头顶三个点（同一片区域，互斥显示） */
+    for (int i = 0; i < 3; i++) {
+        s_spout[i] = lv_obj_create(s_char);
+        lv_obj_set_style_radius(s_spout[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(s_spout[i], COL_CYAN, 0);
+        lv_obj_set_style_bg_opa(s_spout[i], LV_OPA_60, 0);
+        lv_obj_set_style_border_width(s_spout[i], 0, 0);
+        lv_obj_set_hidden(s_spout[i], true);
+
+        s_think_dot[i] = lv_obj_create(s_char);
+        lv_obj_set_size(s_think_dot[i], 8, 8);
+        lv_obj_set_pos(s_think_dot[i], 64 + i * 20, 30);
+        lv_obj_set_style_radius(s_think_dot[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(s_think_dot[i], COL_CYAN, 0);
+        lv_obj_set_style_bg_opa(s_think_dot[i], LV_OPA_70, 0);
+        lv_obj_set_style_border_width(s_think_dot[i], 0, 0);
+        lv_obj_set_hidden(s_think_dot[i], true);
+    }
+    lv_obj_set_size(s_spout[0], 8, 8);
+    lv_obj_set_pos(s_spout[0], 62, 26);
+    lv_obj_set_size(s_spout[1], 11, 11);
+    lv_obj_set_pos(s_spout[1], 80, 14);
+    lv_obj_set_size(s_spout[2], 7, 7);
+    lv_obj_set_pos(s_spout[2], 100, 22);
+
+    /* 声波 5 根：贴在鲸鱼下方、心情词上方。
+     * 只在聆听/在想/说话时出现，高度随 s_tick 起伏 —— 这就是“活人感”的承担者。 */
+    for (int i = 0; i < 5; i++) {
+        s_wave[i] = lv_obj_create(s_stage);
+        lv_obj_set_size(s_wave[i], 4, 8);
+        lv_obj_set_pos(s_wave[i], 74 + i * 10, 220);
+        lv_obj_set_style_radius(s_wave[i], 2, 0);
+        lv_obj_set_style_bg_color(s_wave[i], COL_CYAN, 0);
+        lv_obj_set_style_bg_opa(s_wave[i], LV_OPA_60, 0);
+        lv_obj_set_style_border_width(s_wave[i], 0, 0);
+        lv_obj_set_scrollable(s_wave[i], false);
+        lv_obj_set_clickable(s_wave[i], false);
+        lv_obj_set_hidden(s_wave[i], true);
+    }
+
+    s_mood = lv_label_create(s_stage);
+    lv_obj_set_width(s_mood, STAGE_W);
+    lv_label_set_text_static(s_mood, "待命");
+    lv_obj_set_style_text_align(s_mood, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(s_mood, COL_SUBTEXT, 0);
-    lv_obj_set_style_text_font(s_mood, pet_font(), 0);
-    lv_obj_set_pos(s_mood, 96, 0);
+    lv_obj_set_style_text_font(s_mood, &lv_font_pet_ui_20, 0);
+    lv_obj_align(s_mood, LV_ALIGN_BOTTOM_MID, 0, -8);
+
+    s_mood_vis = 0;
+}
+
+/* 每 50 ms：呼吸上下浮动 + 三态切换（只动小区域，不整屏重画） */
+static void stage_tick(void)
+{
+    if (s_char == NULL) {
+        return;
+    }
+    static const int8_t k_breath[16] = { 0, 1, 2, 3, 3, 2, 1, 0, 0, -1, -2, -3, -3, -2, -1, 0 };
+    int32_t dy = k_breath[(s_tick / 5) % 16];
+    /* 关键帧之间不逐帧改 y，减小脏区；说话时节奏快一倍更有“在讲”的感觉 */
+    if ((s_tick % 3) == 0 || s_mood_vis == 2) {
+        lv_obj_set_y(s_char, s_char_base_y + dy);
+    }
+
+    bool talk = (s_mood_vis == 2);
+    bool think = (s_mood_vis == 1);
+    static const int16_t k_spout_y[3] = { 26, 14, 22 };
+    if (s_char_mouth) {
+        lv_obj_set_hidden(s_char_mouth, !talk);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (s_spout[i]) {
+            bool on = talk && (((s_tick / 2) + i) % 3) != 2;
+            lv_obj_set_hidden(s_spout[i], !on);
+            if (on) {
+                lv_obj_set_y(s_spout[i], k_spout_y[i] - (int32_t)((s_tick / 3 + i) % 4));
+            }
+        }
+        if (s_think_dot[i]) {
+            bool on = think && (((s_tick / 3) + i) % 4) < 3;
+            lv_obj_set_hidden(s_think_dot[i], !on);
+        }
+    }
+
+    /* 声波柱：聆听（3）> 说话（2）> 在想（1）> 待命（0，隐藏）。
+     * 每 2 tick 调一次高度/位置，脏区只有 5×（4px×28px），不会拖垮刷屏。 */
+    static uint8_t wm_last = 0;
+    uint8_t wm = (s_hw_ptt_ui || s_touch_ptt_ui) ? 3 : talk ? 2 : think ? 1 : 0;
+    if (wm != wm_last) {
+        wm_last = wm;
+        lv_color_t wc = (wm == 3) ? COL_RED : (wm == 2) ? COL_GREEN : COL_CYAN;
+        for (int i = 0; i < 5; i++) {
+            if (s_wave[i]) {
+                lv_obj_set_style_bg_color(s_wave[i], wc, 0);
+                lv_obj_set_hidden(s_wave[i], wm == 0);
+            }
+        }
+    }
+    if (wm != 0 && (s_tick % 2) == 0) {
+        int32_t amp = (wm == 3) ? 4 : (wm == 2) ? 3 : 2;
+        for (int i = 0; i < 5; i++) {
+            if (s_wave[i] == NULL) {
+                continue;
+            }
+            int32_t v = k_breath[(s_tick / 2 + i * 3) % 16];   /* -3..3 */
+            int32_t h = 4 + (v + 3) * amp;                     /* 聆听 4..28 */
+            if (h < 4) {
+                h = 4;
+            }
+            lv_obj_set_height(s_wave[i], h);
+            lv_obj_set_y(s_wave[i], 228 - h);
+        }
+    }
 }
 
 static void image_poll(void)
@@ -712,14 +1092,29 @@ static void evt_drain(void)
             }
             break;
         case XZ_EVT_EMOJI:
-            /* 鱼删了，表情本体没有落点；改在顶栏显示中文心情词（说话/在想/开心…） */
+            /* 表情落到左列角色舞台：改鲸鱼配色 + 心情词，再切三态。
+             * ★ 云端在“最后一句入队”时就发 idle，但音频往往还在播 ——
+             *   出声期间忽略 idle，别让鲸鱼提前闭嘴；TTS stop 会统一收尾。 */
             ESP_LOGD(TAG, "emotion: %s", m.text ? m.text : "");
+            if (m.text && strcmp(m.text, "idle") == 0 && s_tts_playing) {
+                break;
+            }
             mood_set(m.text);
             break;
         case XZ_EVT_TTS_STATE:
-            /* role=1 start / role=0 stop；已有文字就撤掉"正在想" */
+            /* role=1 start / role=0 stop：云端这轮是否在出声。
+             * ★ 状态胶囊和声波靠它区分“在线”与“说话中”，不只靠气泡文字。 */
             if (m.role == 1) {
+                s_tts_playing = true;
                 chat_think_end();
+                if (!s_typing_on) {
+                    mood_set("speaking");
+                }
+            } else {
+                s_tts_playing = false;
+                if (!s_typing_on) {
+                    mood_set("idle");
+                }
             }
             break;
         case XZ_EVT_ERROR:
@@ -826,7 +1221,7 @@ static void pet_timer_cb(lv_timer_t *t)
      * 50 ms 吐一次字 ⇒ 每秒 20 次全屏搬运。再叠上点按键产生的刷新，PSRAM 带宽
      * 与 LVGL 线程都会被吃掉：用户看到的就是"打字时偶尔点不动 + 屏闪"。
      * ⇒ 键盘打开期间跳过这些**看不见的**动画，收起时一次性补齐（kb_close_ui）。 */
-    bool kb_open = (s_kb_root != NULL) && !lv_obj_has_flag(s_kb_root, LV_OBJ_FLAG_HIDDEN);
+    bool kb_open = (s_kb_root != NULL) && !lv_obj_is_hidden(s_kb_root);
 
 #if PET_LAG_PROBE
     /* 诊断：正常情况下这个 50 ms 定时器间隔 ≈50 ms；>150 ms 说明 LVGL 线程被
@@ -850,6 +1245,9 @@ static void pet_timer_cb(lv_timer_t *t)
     if (!kb_open) {
         typing_tick();
         chat_think_tick();
+        if (s_visible) {
+            stage_tick();   /* 面板收起时在屏外，别做无意义的脏区 */
+        }
     }
 
     /* 思考占位超时兜底：云端 30 s 没有任何回包（断链 / ASR 空 / 队列丢）时，
@@ -877,26 +1275,62 @@ static void pet_timer_cb(lv_timer_t *t)
         s_prev_ptt_vis = ptt_vis;
     }
 
-    /* 状态行（全中文；省略号统一用 ASCII "..."，中文省略号 U+2026 不在字表里）
-     * ★ 键盘打开时顶栏被不透明键盘层盖住，刷了也看不见 ⇒ 跳过，少一帧全屏搬运。 */
+    /* 状态行（20px 小字 + 呼吸点）：把云端状态机 / TTS / 链路 / 本地 PTT 合成一个
+     * 用户看得懂的词。优先级：聆听 > 说话 > 在想 > 在线 > 启动/休眠 > 待命/离线。
+     * ★ 只在文字变化时落笔（s_status_txt 缓存），避免每 50ms 重排顶栏。 */
     xiaozhi_state_t st = xiaozhi_service_get_state();
     bool chatting = (st == XZ_STATE_CHATTING);
-    if (!kb_open && (chatting != s_prev_chatting || (s_tick % 20) == 0)) {
-        s_prev_chatting = chatting;
-        if (chatting) {
-            lv_label_set_text(s_status, xiaozhi_service_link_up() ? "在线" : "连接中");
-            lv_obj_set_style_text_color(s_status, COL_GREEN, 0);
+    bool listen = (s_hw_ptt_ui || s_touch_ptt_ui);
+    bool speak = (s_tts_playing || s_mood_vis == 2);
+    bool think = (s_think_bub != NULL || s_mood_vis == 1);
+    if (!kb_open && ((s_tick % 5) == 0)) {
+        const char *txt;
+        lv_color_t col;
+        bool live = false;
+        if (listen) {
+            txt = "聆听中"; col = COL_RED; live = true;
+        } else if (speak) {
+            txt = "说话中"; col = COL_GREEN; live = true;
+        } else if (think) {
+            txt = "在想"; col = COL_CYAN; live = true;
+        } else if (chatting) {
+            if (xiaozhi_service_link_up()) {
+                txt = "在线"; col = COL_GREEN;
+            } else {
+                txt = "连接中"; col = COL_CYAN; live = true;
+            }
         } else if (st == XZ_STATE_PREPARING) {
-            lv_label_set_text(s_status, "启动中");
-            lv_obj_set_style_text_color(s_status, COL_SUBTEXT, 0);
+            txt = "启动中"; col = COL_SUBTEXT; live = true;
         } else if (st == XZ_STATE_RELEASING) {
-            lv_label_set_text(s_status, "准备休眠");
-            lv_obj_set_style_text_color(s_status, COL_SUBTEXT, 0);
+            txt = "准备休眠"; col = COL_SUBTEXT;
         } else {
-            lv_label_set_text(s_status, xiaozhi_service_link_up() ? "待命" : "离线");
-            lv_obj_set_style_text_color(s_status,
-                xiaozhi_service_link_up() ? COL_CYAN : COL_RED, 0);
+            txt = xiaozhi_service_link_up() ? "待命" : "离线";
+            col = xiaozhi_service_link_up() ? COL_CYAN : COL_RED;
         }
+        if (strcmp(s_status_txt, txt) != 0) {
+            size_t n = strlen(txt);
+            if (n >= sizeof(s_status_txt)) {
+                n = sizeof(s_status_txt) - 1;
+            }
+            memcpy(s_status_txt, txt, n);
+            s_status_txt[n] = '\0';
+            lv_label_set_text(s_status, txt);
+            lv_obj_set_style_text_color(s_status, col, 0);
+            if (s_live_dot) {
+                lv_obj_set_style_bg_color(s_live_dot, col, 0);
+            }
+            if (s_status_pill) {
+                lv_obj_set_style_border_color(s_status_pill, col, 0);
+            }
+        }
+        /* 呼吸点：活跃态 110..230 起伏，静止态 70；比整块动画便宜得多 */
+        if (s_live_dot) {
+            int32_t p = (int32_t)((s_tick / 2) % 16);
+            int32_t d = (p < 8) ? p : 15 - p;          /* 0..7..0 */
+            lv_opa_t opa = live ? (lv_opa_t)(110 + d * 15) : LV_OPA_70;
+            lv_obj_set_style_bg_opa(s_live_dot, opa, 0);
+        }
+        s_prev_chatting = chatting;
     }
 }
 
@@ -1036,6 +1470,23 @@ static void pet_animate_to(int32_t target_y)
     lv_anim_set_exec_cb(&a, anim_y_cb);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_start(&a);
+
+    /* 滑入/滑出同时淡入淡出：只滑不淡会很“硬”，两段叠起来才有完成度。
+     * 显示 = 0→255；收起 = 当前→0（时长略短，别拖住 SET 的响应感）。 */
+    lv_anim_t o;
+    lv_anim_init(&o);
+    lv_anim_set_var(&o, s_win);
+    if (target_y == 0) {
+        lv_obj_set_style_opa(s_win, LV_OPA_TRANSP, 0);
+        lv_anim_set_values(&o, LV_OPA_TRANSP, LV_OPA_COVER);
+        lv_anim_set_time(&o, PET_SLIDE_MS);
+    } else {
+        lv_anim_set_values(&o, lv_obj_get_style_opa(s_win, LV_PART_MAIN), LV_OPA_TRANSP);
+        lv_anim_set_time(&o, 260);
+    }
+    lv_anim_set_exec_cb(&o, anim_opa_cb);
+    lv_anim_set_path_cb(&o, lv_anim_path_ease_out);
+    lv_anim_start(&o);
 }
 
 /* ============================================================
@@ -1063,12 +1514,14 @@ static void chips_build(lv_obj_t *parent)
     if (n > PET_CHIPS) {
         n = PET_CHIPS;
     }
-    int32_t cw = (n > 0) ? (CHAT_W - (n - 1) * 8) / n : CHAT_W;
+    int32_t cw = (n > 0) ? (PET_W - (n - 1) * 8) / n : PET_W;
 
     for (int i = 0; i < PET_CHIPS; i++) {
         const char *lb = (i < n) ? ai_action_tool_label(i) : NULL;
 
         s_chip[i] = mk_btn(parent, cw, CHIP_H, COL_CARD, false);
+        lv_obj_set_style_bg_opa(s_chip[i], LV_OPA_60, 0);
+        lv_obj_set_style_border_opa(s_chip[i], LV_OPA_50, 0);
         lv_obj_set_pos(s_chip[i], i * (cw + 8), CHIP_Y);
         lv_obj_set_style_pad_all(s_chip[i], 0, 0);
         lv_obj_add_event_cb(s_chip[i], chip_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -1101,25 +1554,71 @@ void pet_overlay_init(void)
     lv_obj_set_size(s_win, BOARD_LCD_H_RES, BOARD_LCD_V_RES);
     lv_obj_set_pos(s_win, 0, BOARD_LCD_V_RES);
     lv_obj_set_scrollable(s_win, false);
-    lv_obj_set_style_bg_color(s_win, COL_BG, 0);
+    /* 底：上冷蓝下深海的竖向渐变，比一整块 COL_BG 更有纵深 */
+    lv_obj_set_style_bg_color(s_win, lv_color_hex(0x11294B), 0);
+    lv_obj_set_style_bg_grad_color(s_win, lv_color_hex(0x07101F), 0);
+    lv_obj_set_style_bg_grad_dir(s_win, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_border_width(s_win, 0, 0);
     lv_obj_set_style_radius(s_win, 0, 0);
     lv_obj_set_style_pad_all(s_win, 12, 0);
 
-    /* ---- 顶栏：标题 + 状态 + 关闭（全中文，关闭键单独用 UI_FONT 画 ✕）---- */
+    /* 舞台背后的两圈柔光（先建 ⇒ 在卡片下面） */
+    glow_build(s_win);
+
+    /* ---- 顶栏：强调条 + 标题 + 状态胶囊 + 关闭 ---- */
+    lv_obj_t *accent = lv_obj_create(s_win);
+    lv_obj_set_size(accent, 4, 32);
+    lv_obj_set_pos(accent, 0, 12);
+    lv_obj_set_style_bg_color(accent, COL_CYAN, 0);
+    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(accent, 2, 0);
+    lv_obj_set_style_border_width(accent, 0, 0);
+    lv_obj_set_scrollable(accent, false);
+
     lv_obj_t *title = lv_label_create(s_win);
     lv_label_set_text_static(title, "大肥鱼");
     lv_obj_set_style_text_color(title, COL_CYAN, 0);
-    lv_obj_set_style_text_font(title, pet_font(), 0);
-    lv_obj_set_pos(title, 0, 0);
+    lv_obj_set_style_text_font(title, &lv_font_pet_title_40, 0);
+    lv_obj_set_pos(title, 14, 2);
 
-    mood_init(s_win);            /* 标题右侧的心情词（emotion 落点） */
+    /* 标题旁的小字：全 ASCII，用 Montserrat 14；给 40px 中文标题做层级陪衬 */
+    lv_obj_t *kicker = lv_label_create(s_win);
+    lv_label_set_text_static(kicker, "DESKTOP PET");
+    lv_obj_set_style_text_color(kicker, COL_SUBTEXT, 0);
+    lv_obj_set_style_text_opa(kicker, LV_OPA_70, 0);
+    lv_obj_set_style_text_font(kicker, UI_FONT, 0);
+    lv_obj_set_style_text_letter_space(kicker, 1, 0);
+    lv_obj_set_pos(kicker, 146, 22);
 
-    s_status = lv_label_create(s_win);
+    /* 状态胶囊：呼吸点 + 20px 状态字（“云端状态反馈”的落点） */
+    s_status_pill = lv_obj_create(s_win);
+    lv_obj_set_size(s_status_pill, 114, 34);
+    lv_obj_align(s_status_pill, LV_ALIGN_TOP_RIGHT, -72, 11);
+    lv_obj_set_style_radius(s_status_pill, 17, 0);
+    lv_obj_set_style_bg_color(s_status_pill, COL_CARD, 0);
+    lv_obj_set_style_bg_opa(s_status_pill, LV_OPA_40, 0);
+    lv_obj_set_style_border_color(s_status_pill, COL_BORDER, 0);
+    lv_obj_set_style_border_width(s_status_pill, 1, 0);
+    lv_obj_set_style_border_opa(s_status_pill, LV_OPA_40, 0);
+    lv_obj_set_style_pad_all(s_status_pill, 0, 0);
+    lv_obj_set_scrollable(s_status_pill, false);
+    lv_obj_set_clickable(s_status_pill, false);
+
+    s_live_dot = lv_obj_create(s_status_pill);
+    lv_obj_set_size(s_live_dot, 8, 8);
+    lv_obj_set_pos(s_live_dot, 12, 13);
+    lv_obj_set_style_radius(s_live_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_live_dot, COL_GREEN, 0);
+    lv_obj_set_style_bg_opa(s_live_dot, LV_OPA_80, 0);
+    lv_obj_set_style_border_width(s_live_dot, 0, 0);
+    lv_obj_set_scrollable(s_live_dot, false);
+    lv_obj_set_clickable(s_live_dot, false);
+
+    s_status = lv_label_create(s_status_pill);
     lv_label_set_text_static(s_status, "离线");
     lv_obj_set_style_text_color(s_status, COL_SUBTEXT, 0);
-    lv_obj_set_style_text_font(s_status, pet_font(), 0);
-    lv_obj_align(s_status, LV_ALIGN_TOP_RIGHT, -72, 0);
+    lv_obj_set_style_text_font(s_status, &lv_font_pet_ui_20, 0);
+    lv_obj_set_pos(s_status, 26, 7);
 
     lv_obj_t *xbtn = mk_btn(s_win, 58, 34, COL_CARD, false);
     lv_obj_align(xbtn, LV_ALIGN_TOP_RIGHT, 0, 11);
@@ -1133,7 +1632,7 @@ void pet_overlay_init(void)
 
     /* 顶栏分隔线：视觉上把"对话"和"标题"分开，比描边整屏更轻 */
     lv_obj_t *sep = lv_obj_create(s_win);
-    lv_obj_set_size(sep, CHAT_W, 1);
+    lv_obj_set_size(sep, PET_W, 1);
     lv_obj_set_pos(sep, 0, TOPBAR_H);
     lv_obj_set_style_bg_color(sep, COL_BORDER, 0);
     lv_obj_set_style_bg_opa(sep, LV_OPA_60, 0);
@@ -1141,9 +1640,12 @@ void pet_overlay_init(void)
     lv_obj_set_style_radius(sep, 0, 0);
     lv_obj_set_scrollable(sep, false);
 
-    /* ---- 对话流（整宽、透明底：气泡自己带底，容器别再套一层）---- */
+    /* ---- 角色舞台（左列）：鲸鱼 + 心情词，例程 home 的“脸” ---- */
+    stage_build(s_win);
+
+    /* ---- 对话流（右列、透明底：气泡自己带底，容器别再套一层）---- */
     s_chat = lv_obj_create(s_win);
-    lv_obj_set_pos(s_chat, 0, CHAT_Y);
+    lv_obj_set_pos(s_chat, CHAT_X, CHAT_Y);
     lv_obj_set_size(s_chat, CHAT_W, CHAT_H);
     lv_obj_set_style_bg_opa(s_chat, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_chat, 0, 0);
@@ -1169,6 +1671,7 @@ void pet_overlay_init(void)
     lv_obj_center(s_ptt_lb);
 
     s_kb_btn = mk_btn(s_win, 150, BAR_H, COL_CARD, false);
+    lv_obj_set_style_bg_opa(s_kb_btn, LV_OPA_60, 0);
     lv_obj_set_pos(s_kb_btn, 498, BAR_Y);
     lv_obj_add_event_cb(s_kb_btn, kb_btn_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *klb = lv_label_create(s_kb_btn);
@@ -1178,6 +1681,7 @@ void pet_overlay_init(void)
     lv_obj_center(klb);
 
     s_clr_btn = mk_btn(s_win, 120, BAR_H, COL_CARD, false);
+    lv_obj_set_style_bg_opa(s_clr_btn, LV_OPA_60, 0);
     lv_obj_set_pos(s_clr_btn, 656, BAR_Y);
     lv_obj_add_event_cb(s_clr_btn, clear_btn_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *clb = lv_label_create(s_clr_btn);
@@ -1189,7 +1693,7 @@ void pet_overlay_init(void)
     /* 图片卡（最后创建 = 最上层；浮在对话流之上，8 s 自动消失） */
     s_img_box = lv_obj_create(s_win);
     lv_obj_set_size(s_img_box, 300, 236);
-    lv_obj_set_pos(s_img_box, CHAT_W - 304, CHAT_Y + 4);
+    lv_obj_set_pos(s_img_box, CHAT_X + CHAT_W - 304, CHAT_Y + 4);
     lv_obj_set_style_bg_color(s_img_box, COL_DARK, 0);
     lv_obj_set_style_border_color(s_img_box, COL_CYAN, 0);
     lv_obj_set_style_border_width(s_img_box, 1, 0);
@@ -1214,7 +1718,7 @@ void pet_overlay_init(void)
     /* 相机取景卡（打卡 / 拍照期间显示；与图片卡同区域，后创建者在上） */
     s_pv_box = lv_obj_create(s_win);
     lv_obj_set_size(s_pv_box, 216, 126);
-    lv_obj_set_pos(s_pv_box, CHAT_W - 220, CHAT_Y + 4);
+    lv_obj_set_pos(s_pv_box, CHAT_X + CHAT_W - 220, CHAT_Y + 4);
     lv_obj_set_style_bg_color(s_pv_box, COL_DARK, 0);
     lv_obj_set_style_border_color(s_pv_box, COL_CYAN, 0);
     lv_obj_set_style_border_width(s_pv_box, 1, 0);
@@ -1240,7 +1744,7 @@ void pet_overlay_init(void)
      *   内容会比容器高 6 px ⇒ lv_obj_create 默认带的 LV_OBJ_FLAG_SCROLLABLE 会把
      *   手指在按键上的轻微拖动判成"滚动"：整层上下窜几像素（看着像频闪），
      *   同时按键的 CLICKED 被滚动取消（"偶尔点了没反应"）。 */
-    lv_obj_clear_flag(s_kb_root, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(s_kb_root, false);
     lv_obj_set_scrollbar_mode(s_kb_root, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_hidden(s_kb_root, true);
 
@@ -1334,7 +1838,7 @@ void pet_overlay_init(void)
     lv_obj_set_style_text_color(s_kb, COL_DARK, LV_PART_ITEMS | LV_STATE_CHECKED);
     /* 同上：buttonmatrix 默认也带 SCROLLABLE，行高/间距取整后哪怕溢出 1 px，
      * 手指在按键上的拖动就会被当成滚动并吃掉 CLICKED ⇒ 关掉。 */
-    lv_obj_clear_flag(s_kb, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(s_kb, false);
     lv_keyboard_set_textarea(s_kb, s_kb_ta);
     lv_obj_add_event_cb(s_kb, kb_ready_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(s_kb, kb_cancel_cb, LV_EVENT_CANCEL, NULL);
@@ -1366,7 +1870,7 @@ void pet_overlay_init(void)
     lv_obj_set_style_text_font(cand, pet_font(), 0);
     /* 候选条也是 buttonmatrix（默认 SCROLLABLE）：手指点候选字时带一点点拖动
      * 就会被判成滚动，候选条的 VALUE_CHANGED 不触发 ⇒ "候选点了没反应"。 */
-    lv_obj_clear_flag(cand, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(cand, false);
     /* ★★ 候选字颜色必须设在 **LV_PART_ITEMS**，设在 part 0 上等于没设
      *   （用户报的"候选文字黑色的看不清"就是这一条）：
      *   候选条本体是 `lv_buttonmatrix`，它在
@@ -1473,6 +1977,23 @@ void pet_overlay_deinit(void)
     s_typing_bub = NULL;
     s_typing_lb = NULL;
     s_think_bub = NULL;
+    s_stage = NULL;
+    s_char = NULL;
+    s_char_body = NULL;
+    s_char_belly = NULL;
+    s_char_eye = NULL;
+    s_char_mouth = NULL;
+    s_char_tail_line = NULL;
+    s_mood = NULL;
+    s_mood_vis = 0;
+    s_status = NULL;
+    s_status_pill = NULL;
+    s_live_dot = NULL;
+    for (int i = 0; i < 5; i++) {
+        s_wave[i] = NULL;
+    }
+    s_tts_playing = false;
+    s_status_txt[0] = '\0';
 }
 
 /* ============================================================
@@ -1523,6 +2044,12 @@ void pet_overlay_hide(void)
          *   **WS 长连接不动** —— 它不属于会话，断了云端就推不到设备。
          *   IDLE 时 stop 返回 INVALID_STATE，无害。 */
         (void)xiaozhi_service_stop();
+
+        /* 收起 = 这轮结束：把没吐完的字补完、思考点撤掉、鲸鱼回到待命，
+         * 下次打开不带着上次的“说话”状态。 */
+        typing_flush();
+        chat_think_end();
+        mood_set("idle");
     }
 }
 

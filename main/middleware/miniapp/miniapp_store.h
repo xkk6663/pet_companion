@@ -34,6 +34,7 @@ extern "C" {
 
 #define MI_STORE_ROOT        "/littlefs/miniapp"
 #define MI_STORE_SD_ROOT     "/sdcard/miniapps"
+#define MI_STORE_SD_BACKUP   "/sdcard/miniapps/backup"
 #define MI_APP_MAX_BYTES     65536     /* 单应用 Lua 源上限（与云端 publish 一致） */
 #define MI_APP_MAX_COUNT     64        /* 最多装多少个应用 */
 #define MI_APP_ID_MAX        65
@@ -92,6 +93,14 @@ bool mi_store_import_from_sd(const char *file, char *errout, size_t errcap);
 
 /** 列出 SD 导入源（.lua 文件），返回条目数。 */
 int mi_store_list_sd(char names[][64], int max);
+
+/**
+ * 从 SD 备份区自动补装：扫描 /sdcard/miniapps/backup 下的 .lua 文件，
+ * 只装 littlefs 里不存在的 id，已存在的不覆盖。SD 未挂载时返回 -1。
+ * 设计给开机异步任务调用（会写 littlefs，不能在 LVGL 线程跑）。
+ * @return 本次补装数量；-1 表示 SD 不可用
+ */
+int mi_store_restore_from_sd(void);
 
 #ifdef __cplusplus
 }

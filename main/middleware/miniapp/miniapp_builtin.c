@@ -61,6 +61,14 @@ static void builtin_task(void *arg)
     (void)arg;
     int n = miniapp_builtin_sync();
     ESP_LOGI(TAG, "boot sync done: new=%d", n);
+
+    /* ★ SD 可能比本任务晚挂载：等 3 s 再扫备份，避免一上电就判“没插卡”。
+     *   只补 littlefs 缺失的 id，不覆盖已有版本。 */
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    int restored = mi_store_restore_from_sd();
+    if (restored > 0) {
+        ESP_LOGI(TAG, "sd backup restored %d app(s)", restored);
+    }
     vTaskDelete(NULL);
 }
 
