@@ -362,7 +362,7 @@ ES8389 双麦(右路反相, 软件固化 0x25.b5)
 **内存纪律（必须照现有做法）**：
 
 - 环形缓冲放 **PSRAM**（8 MB 里划 **1 MB ≈ 32 s** PCM，够 30 s 切片 + 收口），不占内部 RAM；
-- gate_task 栈从**静态池**取（`main/middleware/mem/static_pool.h`），或 4 KB 内部 RAM，
+- gate_task 栈从**静态池**取（`components/mcu_static_pool/include/static_pool.h`），或 4 KB 内部 RAM，
   不能默认 7 KB（会与打卡会话抢最大连续块）；
 - 队列深度 ≤ 4，元素带 `char*` 指向 PSRAM（照 `ai_action.c:88-93` 的做法：句柄在内部 RAM，正文在 PSRAM）。
 

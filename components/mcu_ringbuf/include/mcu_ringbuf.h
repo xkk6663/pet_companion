@@ -1,5 +1,5 @@
-#ifndef __RING_BUF_
-#define __RING_BUF_
+#ifndef MCU_RINGBUF_H_
+#define MCU_RINGBUF_H_
 
 #include <stdint.h>
 #include <stddef.h>
@@ -45,4 +45,4 @@ uint16_t ringbuffer_data_len(ringbuf_t *rb);
 }
 #endif
 
-#endif /* __RING_BUF_ */
+#endif /* MCU_RINGBUF_H_ */

@@ -1,9 +1,13 @@
 """设备侧纯逻辑模块的 host 单测：用本机 gcc 真编译真跑（同一份 .c，不复制实现）。
 
-CI runner 自带 gcc；三个模块分别是：
+CI runner 自带 gcc；覆盖 components/mcu_* 下的纯 C 模块：
   - avi_mjpeg_muxer/demuxer（文件头注释就写明"纯 C99、可脱离 IDF 单测"）
-  - ringbuf（只依赖 libc）
-  - face_quality（只依赖 face_service.h 的类型，用 tests/host/stubs/esp_err.h 顶替）
+  - mcu_ringbuf（只依赖 libc）
+  - mcu_breath_sync（只依赖 stdint）
+  - mcu_text_paging（header-only UTF-8 分页）
+  - mcu_rgb565_bmp（RGB565 → BMP 纯编码）
+  - mcu_static_pool（bump 分配/对齐/耗尽；带最小 ESP-IDF stub）
+  - face_quality（仍留在 main，只依赖 face_service.h 的类型）
 """
 from __future__ import annotations
 
@@ -51,19 +55,31 @@ def _run(exe: Path, *args: str) -> None:
 def test_avi_muxer_demuxer_roundtrip(tmp_path):
     exe = _build(
         tmp_path, "avi_roundtrip",
-        [HOST / "test_avi_roundtrip.c",
-         ROOT / "main/middleware/media/avi_mjpeg_muxer.c",
-         ROOT / "main/middleware/media/avi_mjpeg_demuxer.c"],
-        [ROOT / "main/middleware/media"])
+        [ROOT / "components/mcu_avi_mjpeg/test/test_avi_roundtrip.c",
+         ROOT / "components/mcu_avi_mjpeg/src/avi_mjpeg_muxer.c",
+         ROOT / "components/mcu_avi_mjpeg/src/avi_mjpeg_demuxer.c"],
+        [ROOT / "components/mcu_avi_mjpeg/include"])
     _run(exe, str(tmp_path / "out.avi"), str(tmp_path / "abort.avi"))
+
+
+@pytest.mark.offline
+def test_static_pool_bump_alloc(tmp_path):
+    exe = _build(
+        tmp_path, "static_pool_test",
+        [ROOT / "components/mcu_static_pool/test/test_static_pool.c",
+         ROOT / "components/mcu_static_pool/src/static_pool.c"],
+        [ROOT / "components/mcu_static_pool/include",
+         ROOT / "components/mcu_static_pool/test/stubs"])
+    _run(exe)
 
 
 @pytest.mark.offline
 def test_ringbuf_host_cases(tmp_path):
     exe = _build(
         tmp_path, "ringbuf_test",
-        [HOST / "test_ringbuf.c", ROOT / "main/3rd/ringbuf/ringbuf.c"],
-        [ROOT / "main/3rd/ringbuf"])
+        [ROOT / "components/mcu_ringbuf/test/test_ringbuf.c",
+         ROOT / "components/mcu_ringbuf/src/ringbuf.c"],
+        [ROOT / "components/mcu_ringbuf/include"])
     _run(exe)
 
 
@@ -85,6 +101,26 @@ def test_breath_sync_spec(tmp_path):
     """
     exe = _build(
         tmp_path, "breath_test",
-        [HOST / "test_breath_sync.c", ROOT / "main/middleware/periph/breath_sync.c"],
-        [ROOT / "main/middleware/periph"])
+        [ROOT / "components/mcu_breath_sync/test/test_breath_sync.c",
+         ROOT / "components/mcu_breath_sync/src/breath_sync.c"],
+        [ROOT / "components/mcu_breath_sync/include"])
+    _run(exe)
+
+
+@pytest.mark.offline
+def test_text_paging_boundaries(tmp_path):
+    exe = _build(
+        tmp_path, "text_paging_test",
+        [ROOT / "components/mcu_text_paging/test/test_text_paging.c"],
+        [ROOT / "components/mcu_text_paging/include"])
+    _run(exe)
+
+
+@pytest.mark.offline
+def test_rgb565_bmp_encoding(tmp_path):
+    exe = _build(
+        tmp_path, "rgb565_bmp_test",
+        [ROOT / "components/mcu_rgb565_bmp/test/test_rgb565_bmp.c",
+         ROOT / "components/mcu_rgb565_bmp/src/mcu_rgb565_bmp.c"],
+        [ROOT / "components/mcu_rgb565_bmp/include"])
     _run(exe)

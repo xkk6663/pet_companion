@@ -39,7 +39,7 @@
 #include "middleware/camera/capture_service.h"
 #include "middleware/camera/viewfinder.h"
 #include "middleware/media/record_video_service.h"
-#include "middleware/media/avi_mjpeg_demuxer.h"
+#include "avi_mjpeg_demuxer.h"
 
 #define TAG "FMGR"
 

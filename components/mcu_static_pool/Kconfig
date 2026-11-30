@@ -1,0 +1,7 @@
+config MCU_STATIC_POOL_TOTAL
+    int "Static internal RAM pool size (bytes)"
+    default 12288
+    range 1024 65536
+    help
+        Compile-time .bss arena for fixed-size objects that must live in
+        internal RAM (e.g. short FreeRTOS task stacks). Allocation is bump-only.

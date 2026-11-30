@@ -14,7 +14,7 @@
 
 #include "sdcard_service.h"
 #include "net_time_service.h"
-#include "mem/static_pool.h"          /* ★ 编译期静态内部池：打卡任务栈 */
+#include "static_pool.h"          /* ★ 编译期静态内部池：打卡任务栈 */
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -930,7 +930,7 @@ finish:
 
 /** 起一次性任务。返回 ESP_OK 表示已受理。
  *
- *  ★ 2026-11-01：栈改成**编译期静态池**里的固定块（`mem/static_pool.h`）。
+ *  ★ 2026-11-01：栈改成**编译期静态池**里的固定块（`components/mcu_static_pool`）。
  *    这条任务每次打卡都要建一次、跑几十~几百 ms，是全工程最典型的
  *    "固定尺寸 + 反复分配"对象。改成静态块后：
  *      · 不再向内部堆要 4 KB ⇒ 打卡开始时（相机/音频把内部堆切得最碎的时刻）

@@ -3,11 +3,12 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * PC 单测：桌宠长回复分页（main/ui/pet_paging.h）
+ * PC 单测：UTF-8 文本分页（components/mcu_text_paging/include/text_paging.h）
  *
  * 编译/运行：
- *   gcc -std=c11 -Wall -Wextra -I main/ui tools/pet_paging_test.c -o %TEMP%\pet_paging_test.exe
- *   %TEMP%\pet_paging_test.exe
+ *   gcc -std=c11 -Wall -Wextra -I components/mcu_text_paging/include \
+ *       components/mcu_text_paging/test/test_text_paging.c -o %TEMP%\text_paging_test.exe
+ *   %TEMP%\text_paging_test.exe
  *
  * 只验证纯逻辑（分页边界/UTF-8 不劈字/拼接可还原），不依赖 LVGL。
  */
@@ -16,14 +17,14 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "pet_paging.h"
+#include "text_paging.h"
 
-#define MAX_UNITS_PER_PAGE (PET_PAGE_UNITS + 6)   /* 允许多带 1~2 个标点 */
+#define MAX_UNITS_PER_PAGE (TEXT_PAGE_UNITS + 6)   /* 允许多带 1~2 个标点 */
 
 static int page_units(const char *s, int start, int end)
 {
     int u = 0;
-    for (int p = start; p < end; p = pet_utf8_next(s, p)) {
+    for (int p = start; p < end; p = text_paging_utf8_next(s, p)) {
         u += ((unsigned char)s[p] < 0x80) ? 1 : 2;
     }
     return u;
@@ -37,7 +38,7 @@ static int check_pages(const char *name, const char *s, int want_pages)
     printf("[%s] bytes=%d\n", name, n);
 
     while (pos < n) {
-        int end = pet_page_split(s, pos);
+        int end = text_paging_split(s, pos);
         assert(end > pos);
         assert(end <= n);
         if (end < n) {
@@ -105,7 +106,7 @@ int main(void)
     {
         int n = (int)strlen(buf), pos = 0, count = 0;
         while (pos < n) {
-            int end = pet_page_split(buf, pos);
+            int end = text_paging_split(buf, pos);
             assert(end > pos);
             if (end < n) {
                 assert(memcmp(buf + end - 3, "\xE3\x80\x82", 3) == 0);   /* 断在“。”之后 */

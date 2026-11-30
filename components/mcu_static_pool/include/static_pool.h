@@ -35,8 +35,12 @@
 extern "C" {
 #endif
 
-/** 池总容量（字节，编译期）。对齐按 16 B，向下取整到 16 的倍数。 */
+/** 池总容量（字节，编译期）。对齐按 16 B，向下取整到 16 的倍数。
+ *  可在目标工程编译时用 -DSTATIC_POOL_TOTAL=... 覆盖；ESP-IDF 下也可用
+ *  menuconfig 的 MCU_STATIC_POOL_TOTAL。 */
+#ifndef STATIC_POOL_TOTAL
 #define STATIC_POOL_TOTAL   (12 * 1024)
+#endif
 
 /**
  * @brief 从静态池切一块，16 B 对齐。

@@ -41,9 +41,6 @@ extern "C" {
 #define SCREEN_SHOT_W          BOARD_LCD_H_RES
 #define SCREEN_SHOT_H          BOARD_LCD_V_RES
 
-/** BMP 文件头长度（BITMAPFILEHEADER + BITMAPINFOHEADER） */
-#define SCREEN_SHOT_BMP_HDR    54
-
 /** 800x480 RGB565 的 JPEG 输出上限（q80 典型 60~150 KB，留足余量） */
 #define SCREEN_SHOT_JPEG_MAX   (256 * 1024)
 
@@ -63,18 +60,6 @@ esp_err_t screen_shot_take(uint8_t **rgb565, int *w, int *h, int scale);
 
 /** 释放 screen_shot_take 返回的缓冲（NULL 安全） */
 void screen_shot_free(void *buf);
-
-/** BMP 行跨距（4 字节对齐；800/400 宽时恰好等于 w*3） */
-size_t screen_shot_bmp_stride(int w);
-
-/**
- * @brief 生成 24bpp、top-down（biHeight 为负）的 BMP 头。
- * @param[out] hdr 至少 SCREEN_SHOT_BMP_HDR 字节
- */
-void screen_shot_bmp_header(uint8_t *hdr, int w, int h);
-
-/** 把 RGB565 的第 y 行转换成 BMP 需要的 BGR888（每像素 3 字节） */
-void screen_shot_bmp_row(const uint8_t *rgb565, int w, int y, uint8_t *dst_bgr);
 
 #ifdef __cplusplus
 }

@@ -4999,6 +4999,9 @@ CONFIG_DEFAULT_HAND_GESTURE_CLS_MODEL=0
 CONFIG_HAND_GESTURE_CLS_MODEL_SDCARD_DIR="models"
 # end of models: hand_gesture_cls
 
+# default:
+CONFIG_MCU_STATIC_POOL_TOTAL=12288
+
 #
 # IoT Button
 #

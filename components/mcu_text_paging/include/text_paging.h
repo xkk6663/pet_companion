@@ -5,17 +5,18 @@
  */
 
 /**
- * @file pet_paging.h
- * @brief 桌宠长回复分页（例程 subtitle_pagination 的纯 C 移植）
+ * @file text_paging.h
+ * @brief UTF-8 文本分页（纯 C，可在 PC 上单测）
  *
- * 只依赖 string.h / stdbool / stdint，既能在固件里用，也能在 PC 上单测
- * （tools/pet_paging_test.c）。规则：
- *   - 一行 ≈ 15 个汉字（气泡宽 420px / 28px 字），一页最多 2 行（字幕式滚动）；
- *   - 用“半字单位”计量：ASCII 计 1、非 ASCII 计 2 ⇒ 一页 56 单位（28 汉字）；
+ * 只依赖 <stdbool.h> / <stdint.h> / <string.h>，不依赖 LVGL / ESP-IDF。
+ * 规则：
+ *   - 用“半字单位”计量：ASCII 计 1、非 ASCII 计 2；默认一页 56 单位（28 个汉字）
  *   - 切点优先句末（。！？；.!?;\n），其次停顿（，、：,: 空格 Tab），
- *     都没有才在第 56 个单位硬切；
- *   - 句末/停顿必须出现在本页后半段才采纳，避免把“好。”单独切一页；
- *   - 永远只在 UTF-8 字符边界切，不产生半个汉字。
+ *     都没有才在单位上限处硬切
+ *   - 句末/停顿必须出现在本页后半段才采纳，避免把“好。”单独切一页
+ *   - 永远只在 UTF-8 字符边界切，不产生半个汉字
+ *
+ * 调用方可用编译宏覆盖 `TEXT_PAGE_UNITS` 来适配不同字号/气泡宽度。
  */
 
 #pragma once
@@ -28,10 +29,12 @@
 extern "C" {
 #endif
 
-#define PET_PAGE_UNITS 56
+#ifndef TEXT_PAGE_UNITS
+#define TEXT_PAGE_UNITS 56
+#endif
 
 /* 下一个 UTF-8 字符的起点（越界/空串都安全返回原位置）。 */
-static inline int pet_utf8_next(const char *s, int pos)
+static inline int text_paging_utf8_next(const char *s, int pos)
 {
     unsigned char c = (unsigned char)s[pos];
     if (c == 0) {
@@ -53,7 +56,7 @@ static inline int pet_utf8_next(const char *s, int pos)
 }
 
 /* pos 起是不是某个 3 字节中文标点；sentence 区分句末/停顿。 */
-static inline bool pet_page_cjk_punct(const char *s, int pos, bool sentence)
+static inline bool text_paging_cjk_punct(const char *s, int pos, bool sentence)
 {
     static const struct { const char *p; bool sent; } P[] = {
         { "\xE3\x80\x82", true },  /* 。 */
@@ -75,23 +78,23 @@ static inline bool pet_page_cjk_punct(const char *s, int pos, bool sentence)
     return false;
 }
 
-static inline bool pet_page_is_sentence_end(const char *s, int pos)
+static inline bool text_paging_is_sentence_end(const char *s, int pos)
 {
     unsigned char c = (unsigned char)s[pos];
     if (c < 0x80) {
         return c == '.' || c == '!' || c == '?' || c == ';' || c == '\n';
     }
-    return pet_page_cjk_punct(s, pos, true);
+    return text_paging_cjk_punct(s, pos, true);
 }
 
-static inline bool pet_page_is_break(const char *s, int pos)
+static inline bool text_paging_is_break(const char *s, int pos)
 {
     unsigned char c = (unsigned char)s[pos];
     if (c < 0x80) {
-        return pet_page_is_sentence_end(s, pos) || c == ',' || c == ':' ||
+        return text_paging_is_sentence_end(s, pos) || c == ',' || c == ':' ||
                c == ' ' || c == '\t';
     }
-    return pet_page_is_sentence_end(s, pos) || pet_page_cjk_punct(s, pos, false);
+    return text_paging_is_sentence_end(s, pos) || text_paging_cjk_punct(s, pos, false);
 }
 
 /**
@@ -99,7 +102,7 @@ static inline bool pet_page_is_break(const char *s, int pos)
  *
  * @note 调用的前提是 start 落在 UTF-8 字符边界上（上一页的返回值天然满足）。
  */
-static inline int pet_page_split(const char *s, int start)
+static inline int text_paging_split(const char *s, int start)
 {
     int n = (int)strlen(s);
     int p = start;
@@ -109,12 +112,12 @@ static inline int pet_page_split(const char *s, int start)
     int last_brk = -1, brk_units = 0;
 
     while (p < n) {
-        int np = pet_utf8_next(s, p);
+        int np = text_paging_utf8_next(s, p);
         unsigned char c = (unsigned char)s[p];
         units += (c < 0x80) ? 1 : 2;
         end = np;
-        if (pet_page_is_break(s, p)) {
-            if (pet_page_is_sentence_end(s, p)) {
+        if (text_paging_is_break(s, p)) {
+            if (text_paging_is_sentence_end(s, p)) {
                 last_sent = np;
                 sent_units = units;
             } else {
@@ -123,23 +126,23 @@ static inline int pet_page_split(const char *s, int start)
             }
         }
         p = np;
-        if (units >= PET_PAGE_UNITS) {
+        if (units >= TEXT_PAGE_UNITS) {
             break;
         }
     }
     if (p >= n) {
         return n;
     }
-    if (last_sent > start + 4 && sent_units >= PET_PAGE_UNITS / 2) {
+    if (last_sent > start + 4 && sent_units >= TEXT_PAGE_UNITS / 2) {
         return last_sent;
     }
-    if (last_brk > start + 4 && brk_units >= PET_PAGE_UNITS / 2) {
+    if (last_brk > start + 4 && brk_units >= TEXT_PAGE_UNITS / 2) {
         return last_brk;
     }
     /* 硬切时把紧跟的标点带回本页，避免下一页以“。”或“，”开头。
      * 最多多带 2 个单位，不至于把页撑爆。 */
-    for (int k = 0; k < 2 && end < n && pet_page_is_break(s, end); k++) {
-        end = pet_utf8_next(s, end);
+    for (int k = 0; k < 2 && end < n && text_paging_is_break(s, end); k++) {
+        end = text_paging_utf8_next(s, end);
     }
     return end;
 }

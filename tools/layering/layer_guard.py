@@ -41,7 +41,7 @@ EXCLUDE_DIRS = ("build", "managed_components", ".workbuddy", "components",
 
 # 目标分层（rank 越小越底层）。当前目录树用 PATH_MAP 过渡映射，
 # 迁移完成后可把白名单条目删掉，规则自然收紧。
-RANK = {"platform": 1, "drivers": 2, "services": 3, "business": 4, "ui": 5, "app": 6}
+RANK = {"pure": 0, "platform": 1, "drivers": 2, "services": 3, "business": 4, "ui": 5, "app": 6}
 
 # 目录级默认层号
 PATH_MAP = [
@@ -66,8 +66,6 @@ FILE_MAP = {
     "main/middleware/camera/camera_service": "drivers",
     "main/middleware/camera/ov3660_fmt": "drivers",
     "main/middleware/camera/jpeg_util": "drivers",
-    "main/middleware/media/avi_mjpeg_muxer": "drivers",
-    "main/middleware/media/avi_mjpeg_demuxer": "drivers",
     # L3 服务（策略/管线）
     "main/middleware/camera/viewfinder": "services",
     "main/middleware/camera/face_service": "services",
@@ -98,6 +96,17 @@ FILE_MAP = {
     "main/middleware/ai/ai_speaker": "business",
     "main/middleware/ai/ai_device": "business",
     "main/middleware/ai/ai_action_endpoints": "business",
+}
+
+# 自研可复用组件（只扫 components/mcu_*，vendor 组件仍排除）。
+# 组件不是新的一层：它按 class 挂在 main 的层下面；main 只能依赖同级或更低级组件。
+COMPONENT_MAP = {
+    "components/mcu_avi_mjpeg": "pure",
+    "components/mcu_breath_sync": "pure",
+    "components/mcu_text_paging": "pure",
+    "components/mcu_rgb565_bmp": "pure",
+    "components/mcu_ringbuf": "pure",
+    "components/mcu_static_pool": "drivers",
 }
 
 # 允许出现在 .h 里的平台基础头（只报"板级/硬件类型"泄漏）
@@ -136,6 +145,9 @@ def fp(rule: str, rel: str, code: str) -> str:
 def layer_of(rel: str) -> tuple[str, str]:
     """返回 (layer 名, 所属模块键)"""
     stem = rel.rsplit(".", 1)[0]
+    for prefix, lay in COMPONENT_MAP.items():
+        if rel.startswith(prefix + "/"):
+            return lay, prefix.rsplit("/", 1)[-1]
     for key, lay in FILE_MAP.items():
         if stem == key:
             dir_part = key.rsplit("/", 1)[0]
@@ -164,6 +176,12 @@ def iter_files(root: Path):
         for f in fn:
             if f.endswith(SRC_EXT):
                 yield Path(dp) / f
+    # components 整体被排除，避免扫 vendor；只单独纳入自研 mcu_* 组件。
+    comp = root / "components"
+    if comp.is_dir():
+        for p in comp.glob("mcu_*/**/*"):
+            if p.is_file() and p.suffix in SRC_EXT:
+                yield p
 
 
 def main(argv=None) -> int:
@@ -231,6 +249,11 @@ def main(argv=None) -> int:
                 if tgt and tgt != rel:
                     tlay, tmod = layers[tgt]
                     edge.setdefault((rel, tgt), None)
+                    if rel.startswith("components/mcu_") and any(
+                        inc.startswith(p) for p in ("main/", "platform/", "middleware/", "ui/", "app/")
+                    ):
+                        add("G7", "high", lay, rel, ln, line,
+                            "独立组件反向 include main/，无法原样拖到别的工程")
                     if tlay != "other" and tlay != lay:
                         if RANK[tlay] > RANK[lay]:
                             add("G1", "high", lay, rel, ln, line,

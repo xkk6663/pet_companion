@@ -8,7 +8,7 @@
  * @copyright Copyright (c) 2025
  * @note 修改自rtthread ringbuff 在在单生产/单消费的模式 中可以实现无锁即两个线程只单独操作读和写
  */
-#include "ringbuf.h"
+#include "mcu_ringbuf.h"
 #include <stdlib.h>
 #include <assert.h>
 

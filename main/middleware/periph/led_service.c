@@ -8,7 +8,7 @@
  * @file led_service.c
  * @brief 中间层：RGB LED 服务（WS2812 on GPIO37, RMT 后端）
  *
- * ★★ 2026-11-15：呼吸灯改为「按绝对 UTC 同步」（规范见 middleware/periph/breath_sync.h）
+ * ★★ 2026-11-15：呼吸灯改为「按绝对 UTC 同步」（规范见 components/mcu_breath_sync/include/breath_sync.h）
  *
  * 为什么换掉 led_indicator 的 BSP_LED_BREATHE_SLOW：
  *   - 那个呼吸的相位来自 **本机定时器**（上电时长），两台设备上电时刻不同，

@@ -59,11 +59,8 @@ idf_component_register(SRCS
                         "middleware/periph/led_service.c"
                         ## ---- 陪伴时长累计存档（按日期分桶写 SD，离线也照记）----
                         "middleware/periph/companion_stats.c"
-                        ## ---- 同步呼吸灯：跨设备同相（亮度是绝对 UTC 的纯函数）----
-                        "middleware/periph/breath_sync.c"
+                        ## ---- 同步呼吸灯：components/mcu_breath_sync（绝对 UTC 纯函数）----
                         "middleware/periph/button_service.c"
-                        ## ---- 2026-11-01：编译期静态内部内存池（关键短任务栈不再吃堆）----
-                        "middleware/mem/static_pool.c"
                         ## ---- S8-1：人脸库（特征索引落盘；不依赖 esp-dl）----
                         "middleware/face_db/face_db.c"
                         "middleware/camera/punch_watermark.c"
@@ -79,12 +76,9 @@ idf_component_register(SRCS
                         "middleware/camera/jpeg_util.c"
                         ## ---- S8-2b/S8-3：打卡落盘（RC 校验 + 冷却 + 流水 CSV + 清空）----
                         "middleware/camera/punch_service.c"
-                        "middleware/media/avi_mjpeg_muxer.c"
-                        "middleware/media/avi_mjpeg_demuxer.c"
                         "middleware/media/file_mgr_service.c"
                         "middleware/media/record_video_service.c"
                         "middleware/media/wallpaper_service.c"
-                        "3rd/ringbuf/ringbuf.c"
                         "ui/ui_manager/page_manager.c"
                         "ui/overlay_manager.c"
                         "ui/ui_common.c"
@@ -161,6 +155,9 @@ idf_component_register(SRCS
                                     media_lib_sal gmf_core gmf_audio gmf_io
                                     ## ---- S12 M1：Lua 5.4.4 VM（components/lua 本地组件）----
                                     lua
+                                    ## ---- P0：自研可复用组件（可独立拖入其它工程）----
+                                    mcu_avi_mjpeg mcu_breath_sync mcu_text_paging
+                                    mcu_rgb565_bmp mcu_ringbuf mcu_static_pool
                                     av_processor gmf_ai_audio esp-sr esp_xiaozhi esp-tls
                                     fatfs sdmmc
                                     ## ---- A2DP Source 移植：esp_bt_audio 自带 gmf_core/gmf_io/esp_audio_codec，

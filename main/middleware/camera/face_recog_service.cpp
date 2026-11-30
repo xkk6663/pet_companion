@@ -104,7 +104,7 @@
 #include "dl_image_define.hpp"                 /* dl::image::img_t / PIX_TYPE         */
 #include "dl_tensor_base.hpp"                  /* dl::TensorBase                      */
 
-#include "mem/static_pool.h"                   /* ★ 编译期静态内部池（recog_read 栈） */
+#include "static_pool.h"                   /* ★ 编译期静态内部池（recog_read 栈） */
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"

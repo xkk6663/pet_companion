@@ -1,11 +1,11 @@
 /*
- * host 侧单测：main/3rd/ringbuf 的单生产/单消费环形缓冲。
+ * host 侧单测：mcu_ringbuf 的单生产/单消费环形缓冲。
  * 重点盯三件事：满/空边界、跨镜像回绕、put_force 的"丢旧留新"。
  */
 #include <stdio.h>
 #include <string.h>
 
-#include "ringbuf.h"
+#include "mcu_ringbuf.h"
 
 static int fails;
 #define CHECK(cond) do { \

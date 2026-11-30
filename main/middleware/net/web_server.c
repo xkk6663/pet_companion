@@ -52,7 +52,8 @@
 #include "middleware/periph/boot_guard.h"           /* P0：/api/recovery/clear */
 #include "middleware/periph/flash_guard.h"          /* P0：flash 窗口内给 MJPEG 降速 */
 #include "middleware/net/screen_shot.h"             /* ★ §76：RGB framebuffer 直读 */
-#include "middleware/media/avi_mjpeg_demuxer.h"
+#include "mcu_rgb565_bmp.h"                         /* ★ P0：RGB565 → BMP 纯编码 */
+#include "avi_mjpeg_demuxer.h"
 #include "middleware/media/wallpaper_service.h"     /* ★ §75 补充 2：壁纸管理 */
 #include "middleware/net/web_server.h"
 #include "middleware/net/web_action.h"       /* ★ P2：业务动作端点注册表（本文件不再认识业务） */
@@ -1438,7 +1439,7 @@ static esp_err_t handler_display_shot(httpd_req_t *req)
 
     /* BMP：头 + 每 16 行一块转换后发送 —— 不再为 1.15 MB 的 24bpp 整图
      * 额外申请一次大缓冲（PSRAM 要留给检测模型）。 */
-    const size_t stride = screen_shot_bmp_stride(w);
+    const size_t stride = mcu_rgb565_bmp_stride(w);
     uint8_t *blk = heap_caps_malloc(stride * SHOT_BMP_BLOCK_ROWS,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (blk == NULL) {
@@ -1447,8 +1448,8 @@ static esp_err_t handler_display_shot(httpd_req_t *req)
         return send_json(req, "{\"error\":\"no_mem\"}");
     }
 
-    uint8_t hdr[SCREEN_SHOT_BMP_HDR];
-    screen_shot_bmp_header(hdr, w, h);
+    uint8_t hdr[MCU_RGB565_BMP_HDR];
+    mcu_rgb565_bmp_header(hdr, w, h);
     httpd_resp_set_type(req, "image/bmp");
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"screen.bmp\"");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1462,7 +1463,7 @@ static esp_err_t handler_display_shot(httpd_req_t *req)
         }
         for (int r = 0; r < n; r++) {
             uint8_t *row = blk + (size_t)r * stride;
-            screen_shot_bmp_row(rgb, w, y + r, row);
+            mcu_rgb565_bmp_row(rgb, w, y + r, row);
             if (stride > (size_t)w * 3) {
                 memset(row + (size_t)w * 3, 0, stride - (size_t)w * 3);
             }

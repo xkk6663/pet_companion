@@ -438,17 +438,18 @@ main/
 │   ├── bluetooth/            A2DP Source：bt_audio_service · bt_push_service
 │   ├── camera/               相机 / 拍照 / 人脸检测识别 / 取景器 / JPEG / 打卡 / 打卡水印
 │   ├── face_db/              人脸特征库（SD 持久化 + CRC）
-│   ├── media/                AVI 封装解封装 · 文件管理 · 录像 · 壁纸
-│   ├── mem/                  编译期静态内部内存池（关键短任务栈）
+│   ├── media/               文件管理 · 录像 · 壁纸（AVI 封装/解封装已移入 components/mcu_avi_mjpeg）
 │   ├── net/                  Wi-Fi / SNTP / 网页管理端（web_server + web_action 注册表）
 │   └── periph/               按键 / LED / SD / 文件系统 / 安全重启 / flash 占用闸 / 开机守护
 ├── ui/                       LVGL：splash · 6 个 tab · 浮层 · bin 字体 · 打卡水印上屏
-├── 3rd/ringbuf/              环形缓冲
 └── web/index.html            管理端单页（编译期 EMBED_FILES 内嵌）
 
 components/                   esp_bt_audio（A2DP Source + gmf io_bt）
                               esp_xiaozhi（MCP 引擎 + 音频管线）
                               esp_littlefs · hand_detect · hand_gesture
+                              mcu_avi_mjpeg · mcu_breath_sync · mcu_text_paging
+                              mcu_rgb565_bmp · mcu_ringbuf · mcu_static_pool
+                              （mcu_* 为可原样拖入其它工程的 P0 组件，见 components/README.md）
 littlefs_content/             烧进 storage 的模型与素材（不进固件）
 docs/                         工程规范 / 开发文档 / 项目规划 / 汇报 / 硬件图
 docs/assets/svg/              10 张架构图（系统全景 / 接入拓扑 / 分层模型 / 时序 / 媒体链路…）
@@ -468,7 +469,7 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 |---|---|
 | 设备端代码 | **70,939 行 / 173 个 `.c`·`.h`·`.cpp`**（`main/` 全量，含 `ui/fonts` 生成的字体 C **20,228 行**；业务代码 50,251 行） |
 | 云端代码 | 1,708 行 Python（网关 + 音源代理） |
-| 分层护栏 | 6 条规则（G1~G6），存量 27 条已登记基线，新增违规 CI 直接失败 |
+| 分层护栏 | 7 条规则（G1~G7），存量违规已登记基线，新增违规 CI 直接失败；`components/mcu_*` 按 class 纳入检查 |
 
 ---
 
@@ -479,7 +480,7 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 | 内部 RAM 最大连续块只剩 **7 KB 级**（打卡会话实测 `free=7259 largest=7168`） | Wi-Fi DMA 独占约 51 KB 挪不走；任务栈 + RTOS 对象只能用内部 RAM |
 | 判内存看 `largest_free_block`，不看 `free_size` | TLSF 不解决碎片，"总空闲够" ≠ "能分配" |
 | 做 NVS / littlefs / flash 写的任务栈**必须内部 RAM** | IDF v6.1 擦写前断言 SP 在内部 DRAM，无 API 豁免 |
-| 固定尺寸、必须内部 RAM 的短任务栈走**静态池** | `main/middleware/mem/static_pool.h`：编译期划好 12 KB `.bss`，**只增不减**；静态 TCB 不能自删后立刻复用 |
+| 固定尺寸、必须内部 RAM 的短任务栈走**静态池** | `components/mcu_static_pool/include/static_pool.h`：编译期划好 12 KB `.bss`，**只增不减**；静态 TCB 不能自删后立刻复用 |
 | WS 收包任务里禁止任何阻塞 IO | 阻塞一次就是成片丢包（心跳正常但响应时好时坏） |
 | 只有 LVGL 线程能碰 LVGL | 其它任务只置 `volatile` 标志，由 `lv_timer` 刷新 |
 | 层间依赖只能向内（L0→L4） | 反向依赖 = 改一处崩一片；UI / 业务不许 include `bsp/esp-bsp.h`，屏几何与引脚走 `main/platform/board_map.h`（护栏 G2 会报） |

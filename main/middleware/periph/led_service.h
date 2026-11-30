@@ -8,7 +8,7 @@
  * @file led_service.h
  * @brief 中间层：RGB LED 服务（WS2812 on GPIO37, RMT 后端）
  *
- * ★ 呼吸灯按**绝对 UTC**同步（规范实现见同目录 breath_sync.c/h，2026-11-15）：
+ * ★ 呼吸灯按**绝对 UTC**同步（规范实现见 components/mcu_breath_sync，2026-11-15）：
  *   亮度 = LUT[(utc_us % 4 s)]，不是本机定时器的函数 ⇒ 多台设备并排同相。
  *   - 授时通道：SNTP（net_time_service_time_valid() 为真后每 1 s 喂一口）；
  *   - 未授时：自由运行 + 半亮守卫（现场可区分"同步/未同步"）；

@@ -20,7 +20,7 @@
 #include "platform/board_map.h"
 #include "audio_service.h"
 #include "middleware/mem_diag.h"
-#include "3rd/ringbuf/ringbuf.h"
+#include "mcu_ringbuf.h"
 #include "esp_timer.h"
 
 static const char *TAG = "AUDIO_SVC";
@@ -34,7 +34,7 @@ static SemaphoreHandle_t audio_mux;
 static QueueHandle_t    audio_cmd_queue;
 static audio_evt_cb_t   audio_evt_cb_fn;
 
-/* 播放工作缓冲：用第三方 ringbuf 库管理（main/3rd/ringbuf） */
+/* 播放工作缓冲：用 components/mcu_ringbuf 的环形缓冲管理 */
 static uint8_t     play_rb_pool[BUFFER_SIZE];
 static ringbuf_t   play_rb;
 

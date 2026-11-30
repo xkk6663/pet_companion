@@ -27,7 +27,7 @@
  *
  * ★ 角色舞台 188px：借例程“屏幕中央有张脸”的信息结构，把表情/状态放左边，
  *   右边留 578px 给对话。比早期 288px 的纯装饰鱼窄，气泡仍有 420px 上限。
- * ★ 长回复按 2 行/页切开（`pet_page_split()`），一页吐完再开下一条 —— 就是例程
+ * ★ 长回复按 2 行/页切开（`text_paging_split()`），一页吐完再开下一条 —— 就是例程
  *   `subtitle_pagination` 的移植：优先在句号/问号处断；对话只留最近 8 条，
  *   越旧越淡，视觉上像字幕往上滚。
  *
@@ -57,7 +57,7 @@
 #include "overlay_manager.h"
 #include "ui_theme.h"
 #include "ui_binfont.h"
-#include "pet_paging.h"                 /* 长回复分页（可 PC 单测，见 tools/） */
+#include "text_paging.h"                /* 长回复分页（纯 C，见 components/mcu_text_paging） */
 #include "middleware/ai/xiaozhi_service.h"
 #include "middleware/ai/ai_action.h"
 #include "middleware/ai/cloud_media_service.h"
@@ -155,7 +155,7 @@ static int       s_msg_n;
 static int32_t   s_chat_y;                   /* 下一个气泡的写入 y */
 
 /* 打字机：整段文字逐字吐出（云端一次性下发，观感做成流式）。
- * 长回复按“2 行一页”切（见 pet_page_split）：一页吐完再开下一条，
+ * 长回复按“2 行一页”切（见 text_paging_split）：一页吐完再开下一条，
  * 配合“只留 8 条 + 旧条目降透明度”，视觉上就是字幕往上滚。 */
 static lv_obj_t *s_typing_bub, *s_typing_lb;
 static char      s_typing_full[PET_TEXT_MAX];   /* 整轮回复原文 */
@@ -538,7 +538,7 @@ static void chat_clear(void)
 
 /* ============================================================
  *  打字机：整段文字逐字吐出（云端一次性下发，观感做成流式）
- *  分页规则在 pet_paging.h（纯函数，PC 上可单测）
+ *  分页规则在 text_paging.h（纯函数，PC 上可单测）
  * ============================================================ */
 /* 立刻把当前页补完整（新消息到达时，别让它半句卡着）。
  * 分页后的剩余页不追补 —— 新消息已经抢了话，追着吐旧页只会更乱。 */
@@ -563,7 +563,7 @@ static bool typing_page_begin(void)
     if (s_page_start >= n) {
         return false;
     }
-    s_page_end = pet_page_split(s_typing_full, s_page_start);
+    s_page_end = text_paging_split(s_typing_full, s_page_start);
     int len = s_page_end - s_page_start;
     if (len <= 0) {
         return false;
@@ -653,7 +653,7 @@ static void typing_tick(void)
     int remain = plen - s_typing_pos;
     int step = (remain > 300) ? 6 : (remain > 150) ? 4 : (remain > 60) ? 2 : 1;
     while (step-- > 0 && s_typing_pos < plen) {
-        s_typing_pos = pet_utf8_next(s_typing_page, s_typing_pos);
+        s_typing_pos = text_paging_utf8_next(s_typing_page, s_typing_pos);
     }
 
     /* 只把"本页已吐出的前缀"交给 label，不动 page 原文 */
