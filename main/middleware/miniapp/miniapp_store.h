@@ -1,27 +1,9 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Lua 小应用仓库：littlefs(DATA) + SD(就地跑) + ROM(内置只读) + legacy(平铺)。
+ * S17 起根目录有优先级：DATA > SD > ROM > legacy。
  */
-
-/**
- * @file miniapp_store.h
- * @brief S12 M2-1：Lua 小应用仓库（littlefs 内，目录化）
- *
- * 目录布局（内部 flash，掉电安全、开机即可用）：
- *   /littlefs/miniapp/<id>/app.lua         当前版本（原子写入，见下）
- *   /littlefs/miniapp/<id>/app.lua.bak     上一版本（安装失败/回滚用）
- *   /littlefs/miniapp/<id>/manifest.json   {id,version,name,hash,size}
- *
- * 兼容旧布局：M1 曾把源码平铺成 /littlefs/miniapp/<id>.lua，读取时自动回落。
- *
- * SD 卡不参与运行，只作为导入源（/sdcard/miniapps/ 目录下的 .lua 文件），
- * 见 miniapp_store_import_from_sd() / mi_store_list_sd()：
- *   · 内部 flash 是"已安装区"：开机可枚举、离线可启动、拔卡不影响；
- *   · SD 是"分发区"：用户拷进去的包，导入时才校验+拷入 flash。
- *
- * 线程纪律：本模块只做文件 I/O，不开 LVGL、不跑 Lua；调用方负责在
- *          miniapp_task（内部 RAM 栈）里调，别在 LVGL/ai_action 栈上调。
- */
-
 #pragma once
 
 #include <stdbool.h>
@@ -32,75 +14,108 @@
 extern "C" {
 #endif
 
-#define MI_STORE_ROOT        "/littlefs/miniapp"
-#define MI_STORE_SD_ROOT     "/sdcard/miniapps"
-#define MI_STORE_SD_BACKUP   "/sdcard/miniapps/backup"
-#define MI_APP_MAX_BYTES     65536     /* 单应用 Lua 源上限（与云端 publish 一致） */
-#define MI_APP_MAX_COUNT     64        /* 最多装多少个应用 */
 #define MI_APP_ID_MAX        65
 #define MI_APP_VER_MAX       33
-#define MI_APP_NAME_MAX      33
+#define MI_APP_NAME_MAX      65
+#define MI_APP_PATH_MAX      96
+#define MI_APP_MANIFEST_MAX  4096
+#define MI_APP_MAX_FILES     16
+#define MI_APP_MAX_BYTES     65536
+#define MI_APP_MAX_PKG_BYTES 98304
+
+/* 各根的实际挂载路径（store 内部与 web 端点共用） */
+#define MI_STORE_ROOT         "/littlefs/apps"
+#define MI_STORE_ROM_ROOT     "/littlefs/apps_rom"
+#define MI_STORE_LEGACY_ROOT  "/littlefs/miniapp"
+#define MI_STORE_STAGING      "/littlefs/apps/.staging"
+#define MI_STORE_TRASH        "/littlefs/apps/.trash"
+#define MI_STORE_SD_ROOT      "/sdcard/apps"
+#define MI_STORE_SD_LEGACY    "/sdcard/miniapps"
+#define MI_STORE_SD_BACKUP    "/sdcard/apps/.backup"
+#define MI_STORE_SD_LEGACY_BK "/sdcard/miniapps/backup"
+
+/* SD 根放宽（生态包实测：fruit 561KB / aquarium 702KB / mosaico 1.45MB） */
+#define MI_SD_APP_MAX_FILES  64
+#define MI_SD_MAX_BYTES      524288
+#define MI_SD_MAX_PKG_BYTES  4194304
+
+typedef enum {
+    MI_STORE_ROOT_DATA = 0,     /* /littlefs/apps（默认安装目标） */
+    MI_STORE_ROOT_SD = 1,       /* /sdcard/apps（就地跑，不拷贝） */
+    MI_STORE_ROOT_ROM = 2,      /* 内置只读 */
+    MI_STORE_ROOT_LEGACY = 3,   /* /littlefs/miniapp 平铺旧格式 */
+} mi_root_t;
 
 typedef struct {
     char     id[MI_APP_ID_MAX];
     char     version[MI_APP_VER_MAX];
     char     name[MI_APP_NAME_MAX];
+    char     entry[MI_APP_PATH_MAX];
+    char     icon[MI_APP_PATH_MAX];
+    char     requires[MI_APP_PATH_MAX];
     int      size;
-    bool     legacy;      /* true = M1 平铺文件 <id>.lua，false = 目录化 */
+    int      order;
+    bool     visible;
+    bool     builtin;
+    bool     legacy;
+    bool     on_sd;
 } mi_app_info_t;
 
-/** 建根目录（幂等）。 */
+/* ---------------- 基础仓库 ---------------- */
+
 bool mi_store_init(void);
-
-/**
- * 扫描已安装应用。
- * @param out     输出数组
- * @param max     数组容量
- * @return        实际条目数（<0 表示根目录不可用）
- */
-int mi_store_scan(mi_app_info_t *out, int max);
-
-/** 该 id 是否已安装（目录或旧平铺文件任一存在）。 */
+int  mi_store_scan(mi_app_info_t *out, int max);
 bool mi_store_exists(const char *id);
-
-/** 已安装应用的 Lua 源码字节数（不存在返回 -1）。 */
-int mi_store_size(const char *id);
-
-/**
- * 原子安装：先写 app.lua.tmp → 校验长度 → rename 成 app.lua
- * （旧版先 rename 成 app.lua.bak，失败还能回落）。
- * @return false = 空间不足/写失败（调用方以此拒绝回执 ok）
- */
+bool mi_store_info(const char *id, mi_app_info_t *out);
+bool mi_store_args(const char *id, char *out, size_t cap);
+int  mi_store_size(const char *id);
+int  mi_store_rom_size(const char *id);
+bool mi_store_load(const char *id, uint8_t **out, int *out_len);
 bool mi_store_save(const char *id, const char *version, const char *name,
                    const char *hash, const uint8_t *src, int len);
-
-/**
- * 读源码。成功时 *out 指向 PSRAM 缓冲，调用方用 heap_caps_free 释放。
- * @return false = 不存在/读失败/超限
- */
-bool mi_store_load(const char *id, uint8_t **out, int *out_len);
-
-/** 删除应用（目录 + 旧平铺文件都删干净）。 */
+bool mi_store_rom_save(const char *id, const char *version, const char *name,
+                       const char *hash, const uint8_t *src, int len);
 bool mi_store_remove(const char *id);
 
-/**
- * 从 SD 导入：把 /sdcard/miniapps/<file> 的文件名（去 .lua）当 id，
- * 读入并安装到 littlefs。
- * @param file     文件名（不含路径），如 "clock.lua"
- * @param errout   失败原因（bad_size/io/..），可为 NULL
- */
-bool mi_store_import_from_sd(const char *file, char *errout, size_t errcap);
+/* ---------------- 整包 staging ---------------- */
 
-/** 列出 SD 导入源（.lua 文件），返回条目数。 */
-int mi_store_list_sd(char names[][64], int max);
+bool mi_pkg_begin(const char *id);
+bool mi_pkg_has(const char *id, const char *rel);
+bool mi_pkg_write(const char *id, const char *rel, const uint8_t *data, int len);
+bool mi_pkg_read(const char *id, const char *rel, uint8_t **out, int *out_len);
+bool mi_pkg_entry(const char *id, char *entry, size_t entry_cap,
+                  uint8_t **src, int *src_len,
+                  char *display_name, size_t name_cap,
+                  char *version, size_t ver_cap,
+                  char *args_json, size_t args_cap,
+                  char *err, size_t err_cap);
+bool mi_pkg_commit(const char *id, char *err, size_t err_cap);
+void mi_pkg_abort(const char *id);
+const char *mi_src_check_require(const char *code, int len, char *err, size_t cap);
+bool mi_pkg_check_modules(const char *id, char *err, size_t err_cap);
 
-/**
- * 从 SD 备份区自动补装：扫描 /sdcard/miniapps/backup 下的 .lua 文件，
- * 只装 littlefs 里不存在的 id，已存在的不覆盖。SD 未挂载时返回 -1。
- * 设计给开机异步任务调用（会写 littlefs，不能在 LVGL 线程跑）。
- * @return 本次补装数量；-1 表示 SD 不可用
- */
-int mi_store_restore_from_sd(void);
+/* ---------------- SD 导入 / 迁移 ---------------- */
+
+int  mi_store_list_sd(char names[][64], int max);
+bool mi_store_import_from_sd(const char *name, char *errout, size_t errcap);
+int  mi_store_restore_from_sd(void);
+int  mi_store_migrate_legacy(void);
+
+/* ---------------- S17：根目录 / 分层上限 / 变更序号 ---------------- */
+
+int  mi_root_max_entry(mi_root_t root);
+int  mi_root_max_files(mi_root_t root);
+int  mi_root_max_pkg(mi_root_t root);
+bool mi_store_root_dir(mi_root_t root, char *out, size_t cap);
+bool mi_store_root_of(const char *id, mi_root_t *out);
+bool mi_store_dir(const char *id, char *out, size_t cap);
+bool mi_store_remove_ex(const char *id, mi_root_t root);
+uint32_t mi_store_change_seq(void);
+void mi_store_notify_changed(void);
+
+/** 校验已落在目标目录里的包（清单合法 + entry 存在 + 分层上限；不做模块预检）。 */
+bool mi_store_validate_dir(const char *id, const char *dir, mi_root_t root,
+                           char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

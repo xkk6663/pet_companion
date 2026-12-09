@@ -222,6 +222,25 @@ python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline
 > 降到 **27 处存量**并登记成基线，**新增 0**，CI 已挂这条 step。剩下的按设备类抽驱动（合并 `drv_jpeg` 5→1、`drv_http` 7→1）再收口。
 > 单片可回滚的例外写法：`// layer-guard:ignore <理由>`。
 
+### 3.7 小应用的渲染后端：从"图元回放"走向"官方光栅器"（2026-12-10）
+
+Lua 小应用（`display` 模块）这条链路当前有两代后端，**第二代已定方案、待实施**：
+
+| | 一代（现状） | 二代（S18 计划） |
+|---|---|---|
+| 渲染 | Lua 画图元 → `miniapp_screen` 采集场景 → LVGL 在 `LV_EVENT_DRAW_MAIN` 里回放 | Lua 调官方 `display` → **官方 span 光栅器直写像素**（`display_raster`） |
+| 上屏 | LVGL 失效 + 面板 direct flush | 脏矩形 → 面板 fb **零拷贝**，借 LVGL 的 buffer 轮换/swap 语义 |
+| 实测 | `clock_dial` 537 图元 → **146 ms/帧、5 fps**（CPU 90~99%） | 目标 ≤ 25 ms / ≥ 20 fps |
+| 结论来源 | 分段计时 `seg[bg=3~6 sh=114~155 tx≈0]us`；同样本对比 neon 480 图元全屏反而只要 97 ms ⇒ **耗时随图元数线性、与像素面积无关**（≈200~270 µs/图元，是 LVGL 单图元固定开销） | — |
+
+已拍板的两个决策：**① 走零拷贝**（给官方 `display_config_t` 加 `external_fb[2]` 注入，1 处 patch、可回灌上游；
+不自持 fb，避免每帧 768 KB memcpy 把全屏游戏压到 18~20 fps）；**② `screen:image()` 一期不做**
+（保持 `not supported`，`blit` 覆盖裸像素，等 M6 视需求再搬 `lua_module_image`）。
+
+同一轮还把任务栈这块内部 RAM 的大头做了治理：**碰 flash（读也算）的任务留内部栈，其余搬 PSRAM 或改 `.bss` 静态栈**
+（已落 PSRAM 9 个任务 34,816 B、`.bss` 6 个 29,184 B），全表 23 项 104,448 B。
+判据、真机账单、8 条坑与复测清单见《内存优化可执行方案》§18；移植步骤见 S18 计划。
+
 ---
 
 ## 4. 大肥鱼（AstrBot）是怎么接进 ESP32 的
@@ -506,6 +525,10 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 | `cloud/gateway/deploy_gateway.sh` | 网关服务器侧一键部署（`config.json` 已存在则不覆盖，防冲掉线上 key） |
 | `cloud/music_proxy/` | 点歌音源代理（Docker） |
 | `tools/layering/layer_guard.py` | 分层护栏：G1~G6 六条规则，`--baseline` 只报新增，`--update-baseline <path>` 刷新基线 |
+| `tools/serial_cmd.py` | 串口命令编排：`--total/--gate/--seq "秒:命令"`，可发 `help/mem/launch/tap/key/back/fps/reboot`，日志落 `serial_cmd.txt` |
+| `tools/shot_frame.py` + `tools/frame_to_png.py` | 局域网抓 RGB565 帧（`/api/display/frame`）并转 PNG，可 SHA 对比判断"画面是否真变了" |
+| `tools/build_now.ps1` / `tools/flash_now.ps1` | 只编译 / 只刷写，日志落 `build_now.log`、`flash_now.log` |
+| `tools/bin_has_str.py` | 校验"固件里到底有没有这段代码"（`.bin` 字符串命中计数），避免刷了旧镜像白调一轮 |
 | [`cloud/README.md`](cloud/README.md) | 云端四个子目录的部署顺序 + **需要自备但绝不入库**的密钥清单 |
 
 **排障口诀**：先看 `[GW]` 日志定位"云端没发 / 设备没收到"，再看设备 `EVT:` 日志定位
@@ -521,6 +544,10 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 - [通信接口规范 ICD](docs/开发文档/通信接口规范_ICD.md) —— 帧格式与字段级定义
 - [S10 陪伴体三层扩展](docs/开发文档/S10_陪伴体三层扩展_闸门_记忆与MCP资源.md) —— 闸门（VAD 事件切片）、记忆（append-only 事件流）与 MCP resources：P0/P3/P5/P6 已实施，P1/P2/P4 默认关闭待实机验收（工具见 [cloud/memory](cloud/memory/README.md)）
 - [S13 Lua 小应用子系统](docs/开发文档/S13_Lua小应用子系统_实现说明.md) —— 运行时/仓库/APPS 页、云端生成链路、SD 自动镜像与开机补装
+- [S16 小应用包格式对齐 ESP-Claw 官方生态](docs/开发文档/S16_Lua小应用包格式对齐ESP-Claw官方生态_技术方案.md) —— launcher/scripts/assets 包结构、DFN1 字库、API 契约
+- [S17 Lua 小应用业务整体移植](docs/开发文档/S17_Lua小应用业务整体移植_可执行计划.md) —— 生态包逐项落地清单
+- [S18 官方 `lua_module_display` 完整移植](docs/开发文档/S18_官方lua_module_display完整移植_可执行计划.md) —— **渲染后端换血**：官方光栅器 + 零拷贝上屏，M0~M6 阶段与验收矩阵
+- [内存优化可执行方案 · §18 任务栈专项](docs/开发文档/内存优化可执行方案.md) —— 栈能不能搬（碰 flash 读也算）、`.bss` 静态栈、真机账单与 8 条坑
 - [S14 大肥鱼对话浮窗（纯 C）](docs/开发文档/S14_大肥鱼对话浮窗_纯C改造说明.md) —— 状态胶囊、两行字幕流、字模层级、滑入淡入与 child0 踩坑
 - [S15 设备屏幕抓图与移植指南](docs/开发文档/S15_设备屏幕抓图_局域网调试与移植指南.md) —— framebuffer 直读、BMP 流式发送、局域网抓图、移植到其他项目
 - [工程规范](docs/工程规范/) —— 分层 / 命名 / 注释 / 代码风格 / 问题复盘

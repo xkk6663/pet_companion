@@ -33,6 +33,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "platform/task_ext.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -89,6 +90,10 @@ static bool               s_active;
 static QueueHandle_t      s_q;
 static TaskHandle_t       s_up_task;
 static TaskHandle_t       s_retry_task;
+/* ★ 2026-12-10：两个任务都会落盘（待补传切片），所以栈必须内部；
+ *   但改 .bss 静态栈，运行时零 heap 分配。 */
+TASK_INT_STATIC(s_up, 4096);
+TASK_INT_STATIC(s_retry, 3072);
 
 static inline size_t ring_off(uint64_t abs) { return (size_t)(abs % SLICE_RING_BYTES); }
 
@@ -449,13 +454,17 @@ esp_err_t slice_client_init(void) {
         ESP_LOGE(TAG, "sync primitive alloc failed");
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreatePinnedToCore(slice_up_task, "slice_up", 4096, NULL, 4,
-                                &s_up_task, 0) != pdPASS) {
+    /* ★ 2026-12-10：两个任务都会走 save_pending()/retry_once() 的 fopen("wb")/unlink，
+     *   栈必须内部；改用 .bss 静态栈，免得在碎片堆里找 4 KB / 3 KB 连续块。 */
+    s_up_task = task_int_create_static(slice_up_task, "slice_up", 4096, NULL, 4, 0,
+                                       &s_up_tcb, s_up_stack);
+    if (s_up_task == NULL) {
         ESP_LOGE(TAG, "upload task create failed");
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreatePinnedToCore(slice_retry_task, "slice_retry", 3072, NULL, 2,
-                                &s_retry_task, 0) != pdPASS) {
+    s_retry_task = task_int_create_static(slice_retry_task, "slice_retry", 3072, NULL, 2, 0,
+                                          &s_retry_tcb, s_retry_stack);
+    if (s_retry_task == NULL) {
         ESP_LOGW(TAG, "retry task create failed (online push still works)");
     }
     ESP_LOGI(TAG, "ready: ring=%uKB, max=%ds, queue=%d",

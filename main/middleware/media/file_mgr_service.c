@@ -33,6 +33,7 @@
 #include <unistd.h>                     /* unlink */
 #include <dirent.h>
 #include <sys/stat.h>
+#include "platform/task_ext.h"          /* .bss 静态栈建任务（反正本任务要写盘） */
 
 #include "middleware/periph/sdcard_service.h"
 #include "middleware/camera/camera_service.h"
@@ -55,6 +56,8 @@ static uint16_t *s_pv[2] = {NULL, NULL};
 /* ---- 服务对象 ---- */
 static QueueHandle_t s_cmd_q = NULL;
 static TaskHandle_t  s_task  = NULL;
+/* ★ 2026-12-10：fmgr 是永久单例且必须内部栈 ⇒ 栈放 .bss，运行时零 heap 分配。 */
+TASK_INT_STATIC(s_fmgr, 4608);
 static volatile bool s_inited = false;
 
 static volatile file_mgr_evt_cb_t s_cb = NULL;
@@ -434,10 +437,12 @@ esp_err_t file_mgr_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    /* 内部 RAM 栈：本任务做文件 IO（F35 铁律） */
-    if (xTaskCreatePinnedToCore(files_task, "fmgr", 4608, NULL,
-                                4, &s_task, 1) != pdPASS) {
-        ESP_LOGE(TAG, "xTaskCreatePinnedToCore(fmgr) FAILED (internal RAM tight)");
+    /* 内部 RAM 栈：本任务做文件 IO（F35 铁律），且是永久单例 ⇒ 用 .bss 静态栈，
+     * 免得在碎片化的堆里找 4.5 KB 连续块。 */
+    s_task = task_int_create_static(files_task, "fmgr", 4608, NULL, 4, 1,
+                                    &s_fmgr_tcb, s_fmgr_stack);
+    if (s_task == NULL) {
+        ESP_LOGE(TAG, "static create fmgr FAILED");
         return ESP_ERR_NO_MEM;
     }
 

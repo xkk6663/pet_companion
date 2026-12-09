@@ -89,6 +89,14 @@ typedef struct {
 void net_time_service_start(void);
 
 /**
+ * @brief 收到 WIFI_EVT_GOT_IP 后调用（**唯一**"确实已联网"的入口）
+ * @note  服务任务可以在开机早期先建好（省内部 RAM 碎片），但**只允许**由本函数
+ *        唤醒它去跑 SNTP/TLS —— 早建阶段链路未就绪，此时跑 TLS 会硬看门狗复位。
+ *        任务尚未建好时，本函数会顺手 start() 并补通知。
+ */
+void net_time_service_on_got_ip(void);
+
+/**
  * @brief SNTP 是否已完成校时（系统时间是否可信）
  * @return true 表示时间已同步过，UI 可以显示时钟
  */

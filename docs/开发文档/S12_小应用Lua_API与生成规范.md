@@ -25,7 +25,9 @@
 ```lua
 function on_start() end          -- 可选：VM 载入后调一次
 function on_tick(dt) end         -- 必须：约每 20ms 调一次（dt 固定 20，单位 ms）
-function on_button_click(k, e) end  -- 可选：按键回调（与 input.pop() 二选一，别混用）
+function on_button(k, e) end        -- 可选：按键回调（推荐）。k:0=SET 1=MODE 2=VOL- 3=VOL+；
+                                    -- e:0=按下 1=抬起 2=单击 3=双击 4=长按结束
+function on_button_click(name) end  -- 可选：老写法（仍兼容），name="set"/"mode"/"vol_down"/"vol_up"。与 input.pop() 二选一，别混用
 function on_touch(x, y, e) end      -- 可选：触摸回调（与 touch.pop() 二选一）
 ```
 

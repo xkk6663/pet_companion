@@ -46,6 +46,7 @@
 #include "mic_gate.h"
 #include "middleware/bluetooth/bt_audio_service.h"
 #include "middleware/bluetooth/bt_push_service.h"
+#include "platform/task_ext.h"
 
 static const char *TAG = "MP_SVC";
 
@@ -547,8 +548,10 @@ void media_player_service_init(void)
 {
     s_cmd_q = xQueueCreate(4, sizeof(mp_cmd_t));
     MEM_FAIL_FAST(s_cmd_q, TAG, "xQueueCreate(4, mp_cmd_t)", 4 * sizeof(mp_cmd_t));
-    BaseType_t ok = xTaskCreate(mp_task, "mp_task", 3072, NULL, 5, &s_task);
-    MEM_FAIL_FAST(ok == pdPASS, TAG, "xTaskCreate(mp_task, 3072)", 3072);
+    /* ★ 2026-12-10：本任务只**读**文件（esp_extractor/io_file）+ 解码 + 写 codec，
+     *   全文件无 fwrite/nvs/partition 调用 ⇒ 栈搬 PSRAM（3 KB 从内部让出）。 */
+    s_task = task_ext_create(mp_task, "mp_task", 3072, NULL, 5, tskNO_AFFINITY);
+    MEM_FAIL_FAST(s_task != NULL, TAG, "task_ext_create(mp_task, 3072)", 3072);
     bt_audio_service_set_push_finished_cb(mp_bt_finished_cb);
     ESP_LOGI(TAG, "media_player_service ready (link lazy-init on first play)");
 }

@@ -16,6 +16,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -23,10 +24,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_rom_md5.h"
+#include "esp_timer.h"
+#include "cJSON.h"
 #include "middleware/periph/fs_service.h"
 #include "middleware/audio/audio_service.h"
 #include "miniapp_screen.h"
 #include "miniapp_store.h"
+#include "mi_modules.h"
 #include "page_manager.h"
 #include "ui/page_miniapp.h"
 
@@ -34,47 +38,67 @@
 #include "lua.h"
 #include "lualib.h"
 #include "esp_timer.h"
+#include "platform/task_ext.h"
 
 #define TAG "MINIAPP_RT"
 
 #define MI_MAX_SRC        65536
 #define MI_LUA_BUDGET     (256 * 1024)
-#define MI_TASK_STACK     (8 * 1024)   /* ★ 必须内部 RAM：本任务会 fopen/fwrite
-                                         *   落盘 littlefs（SPI flash 操作），PSRAM 栈会命中
-                                         *   assert(esp_task_stack_is_sane_cache_disabled())。
-                                         *   12KB 在 AFE/WiFi 起来后常常拿不到连续 internal，
-                                         *   会 task create failed 导致所有小应用都打不开 */
+#define MI_LUA_BUDGET_CLAW (512 * 1024)  /* 生态包：sprite 常驻 + 多脚本，256K 不够 */
+#define MI_TASK_STACK     (8 * 1024)   /* ★ 2026-12-09：5K 启动生态包时 Stack protection
+                                        *   fault；16K 提前建会挤掉 audio AFE 的内部块（开机崩）；
+                                        *   PSRAM 栈会被字库 flash 读断言拦住。折中 8K，仍是内部
+                                        *   RAM，仍放在 PageManager_Load 之前建（largest≈11K）。 */
 #define MI_TICK_MS        20
 #define MI_MAX_TICK_ERR   3
 #define MI_FIRST_DRAW_MS  2000    /* 首帧屏障上限（例程 wait_frame 同值） */
 #define MI_URL_MAX        512     /* 云端下发的是网关短链，512 足够（曾用 2048，
                                      * 导致 mi_req_t 在 ai_action 的 7KB 栈上溢出） */
 
+/* Lua 计数钩子：只让出 CPU，不改变脚本语义、不抛错误。
+ * 生态包（snake_game 等）在自己 while 主循环里长期占住 runtime 任务，
+ * 没有让出点会饿死 IDLE0 → task_wdt 复位。 */
+static void lua_tick_yield(lua_State *L, lua_Debug *ar)
+{
+    (void)L;
+    (void)ar;
+    vTaskDelay(1);
+}
+
 typedef struct {
     char id[65];
     char version[33];
-    char name[33];
-    char url[MI_URL_MAX];
-    char hash[33];
-    int size;
-    bool from_store;      /* true = 不走网络，直接从 littlefs 仓库读源码 */
-    bool no_ack;          /* true = 异步请求，处理完不回 s_done（避免残留信号） */
+    char name[65];
+    char url[MI_URL_MAX];         /* v1：单文件 URL；v2：包根 URL（base_url） */
+    char hash[33];                /* v1：整文件 MD5；v2：可空 */
+    int size;                     /* v1：文件字节数；v2：manifest total_size（0=未知） */
+    bool from_store;              /* true = 不走网络，直接从仓库读源码 */
+    bool pkg;                     /* true = v2 目录包安装（清单 + 逐文件） */
+    bool no_ack;                  /* true = 异步请求，处理完不回 s_done（避免残留信号） */
 } mi_req_t;
 
 static lua_State *s_L;
 static char s_cur_id[65];
 static char s_cur_ver[33];
-static char s_cur_name[33];
+static char s_cur_name[65];
 
 static SemaphoreHandle_t s_mtx;      /* 保护 s_L 与 on_tick */
 static QueueHandle_t s_req_q;
 static SemaphoreHandle_t s_done;
 static TaskHandle_t s_task;
+/* ★ 2026-12-10：任务改成"静态创建 + 栈放 .bss"，把 8 KB 从堆里挪到链接期
+ *   （读 littlefs 会关 cache，栈在 PSRAM 上必断言，所以只能内部）。 */
+TASK_INT_STATIC(s_mi, 8 * 1024);
+static bool         s_stack_psram;
 static mi_req_t s_req;               /* 队列只允许一条，复用同一块内存 */
 static mi_req_t s_install_req;       /* 安装参数暂存（留在 .bss，别占 ai_action 栈） */
 static mi_req_t s_launch_req;        /* 本地启动参数（只带 id，源码从 store 读） */
 static char s_verdict[256];
 static size_t s_lua_bytes;
+static size_t s_budget = MI_LUA_BUDGET;
+static bool s_claw_mode;              /* 当前/最近一次应用是否为生态自持主循环 */
+static bool s_claw_launched;          /* 本次 vm_build 已在原地跑完 claw 循环 */
+static char s_cur_dir[256];           /* 当前应用目录（SD 可执行根） */
 static volatile int s_tick_err;
 static volatile int s_present_cnt;
 static volatile bool s_stop_req;      /* 宿主页面已关 → 下一轮 tick 前回收 VM */
@@ -94,6 +118,8 @@ static volatile int s_t_e[MI_TOUCH_RING];
 static volatile int s_t_head;
 static volatile int s_t_tail;
 static volatile int s_t_down;          /* 当前是否有手指按下 */
+static volatile int s_snap_down;       /* display:touch() 快照：按下中 */
+static volatile int s_snap_x, s_snap_y;
 
 static volatile int s_stat_keys;
 static volatile int s_stat_touches;
@@ -236,8 +262,9 @@ static void sound_beep(uint16_t freq, uint16_t ms)
      *   之前 prio=4 与 taskLVGL 同级、同核，连续 beep 时把 LVGL 挤到看门狗报警
      *   （串口 task_wdt: CPU 0 taskLVGL + UI_PET lvgl lag 183ms）。 */
     if (s_snd_task == NULL) {
-        if (xTaskCreatePinnedToCore(sound_task, "mi_snd", 3072, NULL, 1, &s_snd_task, 1) != pdPASS) {
-            s_snd_task = NULL;
+        /* 音效任务只走 I2S 写，不碰 flash 写 ⇒ 栈放 PSRAM（3 KB 让给内部） */
+        s_snd_task = task_ext_create(sound_task, "mi_snd", 3072, NULL, 1, 1);
+        if (s_snd_task == NULL) {
             return;
         }
     }
@@ -289,6 +316,13 @@ void miniapp_touch_push(int x, int y, int evt)
     s_t_e[s_t_head] = evt;
     s_t_head = next;
     s_t_down = (evt == MI_TOUCH_UP) ? 0 : 1;
+    if (evt == MI_TOUCH_UP) {
+        s_snap_down = 0;
+    } else {
+        s_snap_down = 1;
+        s_snap_x = x;
+        s_snap_y = y;
+    }
     s_stat_touches++;
 }
 
@@ -325,6 +359,23 @@ void miniapp_input_stats(int *keys, int *touches)
     if (touches != NULL) {
         *touches = s_stat_touches;
     }
+}
+
+bool miniapp_runtime_is_claw_mode(void) { return s_claw_mode; }
+bool miniapp_runtime_stop_requested(void) { return s_stop_req; }
+const char *miniapp_runtime_app_dir(void)
+{
+    return s_cur_dir[0] != '\0' ? s_cur_dir : NULL;
+}
+int miniapp_runtime_touch_snapshot(int ids[], int xs[], int ys[], int max)
+{
+    if (max <= 0 || !s_snap_down) {
+        return 0;
+    }
+    ids[0] = 0;
+    xs[0] = s_snap_x;
+    ys[0] = s_snap_y;
+    return 1;
 }
 
 void miniapp_input_push(int id, int evt)
@@ -383,7 +434,7 @@ static void *mi_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
         return NULL;
     }
     if (ptr == NULL) {
-        if (s_lua_bytes + nsize > MI_LUA_BUDGET) {
+        if (s_lua_bytes + nsize > s_budget) {
             return NULL;
         }
         mi_hdr_t *h = heap_caps_malloc(nsize + sizeof(mi_hdr_t),
@@ -397,7 +448,7 @@ static void *mi_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
     }
     mi_hdr_t *h = ((mi_hdr_t *)ptr) - 1;
     size_t old = h->sz;
-    if (s_lua_bytes - old + nsize > MI_LUA_BUDGET) {
+    if (s_lua_bytes - old + nsize > s_budget) {
         return NULL;
     }
     mi_hdr_t *nh = heap_caps_realloc(h, nsize + sizeof(mi_hdr_t),
@@ -422,7 +473,7 @@ static uint32_t arg_color(lua_State *L, int idx)
 static int l_scr_begin(lua_State *L)
 {
     (void)L;
-    miniapp_screen_begin();
+    miniapp_screen_begin(true);   /* legacy API：每帧清屏，应用自己重画全部 */
     return 0;
 }
 
@@ -614,66 +665,133 @@ static void open_controlled_libs(lua_State *L)
     luaL_setfuncs(L, s_sound_lib, 0);
     lua_setglobal(L, "sound");
 
+    /* S17：生态包契约（require/loadfile/io/debug/storage/json/system/delay + display） */
+    mi_modules_install(L);
+
     miniapp_input_flush();     /* 新 VM 不吃旧应用的残按键 */
     miniapp_touch_flush();
+}
+
+/* ============================================================
+ *  args 注入（launcher.json 的 args 对象 → 全局 args 表）
+ * ============================================================ */
+
+static void push_json_value(lua_State *L, const cJSON *v)
+{
+    if (v == NULL) {
+        lua_pushnil(L);
+    } else if (cJSON_IsObject(v)) {
+        lua_newtable(L);
+        for (const cJSON *c = v->child; c != NULL; c = c->next) {
+            push_json_value(L, c);
+            lua_setfield(L, -2, (c->string != NULL) ? c->string : "");
+        }
+    } else if (cJSON_IsArray(v)) {
+        lua_newtable(L);
+        int i = 1;
+        for (const cJSON *c = v->child; c != NULL; c = c->next) {
+            push_json_value(L, c);
+            lua_rawseti(L, -2, i++);
+        }
+    } else if (cJSON_IsString(v)) {
+        lua_pushstring(L, v->valuestring != NULL ? v->valuestring : "");
+    } else if (cJSON_IsBool(v)) {
+        lua_pushboolean(L, cJSON_IsTrue(v));
+    } else if (cJSON_IsNumber(v)) {
+        lua_pushnumber(L, v->valuedouble);
+    } else {
+        lua_pushnil(L);
+    }
+}
+
+static void inject_args(lua_State *L, const char *args_json)
+{
+    lua_newtable(L);
+    if (args_json != NULL && args_json[0] != '\0') {
+        cJSON *a = cJSON_Parse(args_json);
+        if (cJSON_IsObject(a)) {
+            lua_pop(L, 1);              /* 丢掉空表，换成真实 args */
+            push_json_value(L, a);
+        }
+        cJSON_Delete(a);
+    }
+    lua_setglobal(L, "args");
 }
 
 /* ============================================================
  *  下载 + 校验
  * ============================================================ */
 
-static const char *download_source(const mi_req_t *r, uint8_t **out_buf, int *out_len)
+/**
+ * 通用 HTTP GET（明文/HTTPS 均可）。max=0 表示只按 Content-Length 分配。
+ * 成功时 *out 为 PSRAM 缓冲，调用方 heap_caps_free。
+ * @return NULL 成功，否则返回 reason 字符串（http_fail/oom/bad_size/no_len）
+ */
+static const char *http_get(const char *url, int max, uint8_t **out, int *out_len)
 {
-    *out_buf = NULL;
+    *out = NULL;
     *out_len = 0;
 
-    uint8_t *buf = heap_caps_malloc((size_t)r->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (buf == NULL) {
-        return "oom";
-    }
-
     esp_http_client_config_t cfg = {
-        .url = r->url,
-        .timeout_ms = 15000,
+        .url = url,
+        .timeout_ms = 20000,
         .buffer_size = 4096,
         .keep_alive_enable = false,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (cli == NULL) {
-        heap_caps_free(buf);
         return "http_fail";
     }
 
     const char *reason = NULL;
+    uint8_t *buf = NULL;
+    int cap = max;
     int got = 0;
+
     if (esp_http_client_open(cli, 0) != ESP_OK) {
         reason = "http_fail";
         goto out;
     }
     int clen = esp_http_client_fetch_headers(cli);
     if (esp_http_client_get_status_code(cli) != 200) {
-        ESP_LOGW(TAG, "download HTTP %d", esp_http_client_get_status_code(cli));
+        ESP_LOGW(TAG, "GET %s -> HTTP %d", url, esp_http_client_get_status_code(cli));
         reason = "http_fail";
         goto out;
     }
-    if (clen > 0 && clen != r->size) {
-        ESP_LOGW(TAG, "content-length %d != size %d", clen, r->size);
+    if (cap <= 0) {
+        if (clen < 0) {
+            reason = "no_len";
+            goto out;
+        }
+        cap = clen;
+    } else if (clen > 0 && clen > cap) {
+        ESP_LOGW(TAG, "content-length %d > cap %d", clen, cap);
         reason = "bad_size";
         goto out;
     }
-    while (got < r->size) {
-        int n = esp_http_client_read(cli, (char *)buf + got, r->size - got);
+    if (cap <= 0 || cap > MI_MAX_SRC) {
+        reason = "bad_size";
+        goto out;
+    }
+
+    buf = heap_caps_malloc((size_t)cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        reason = "oom";
+        goto out;
+    }
+    while (got < cap) {
+        int n = esp_http_client_read(cli, (char *)buf + got, cap - got);
         if (n < 0) {
             reason = "http_fail";
             goto out;
         }
         if (n == 0) {
-            break;  /* EOF 提前 */
+            break;                     /* EOF */
         }
         got += n;
     }
-    if (got != r->size) {
-        ESP_LOGW(TAG, "got %d B, want %d B", got, r->size);
+    if (got <= 0) {
         reason = "bad_size";
         goto out;
     }
@@ -682,11 +800,29 @@ out:
     esp_http_client_close(cli);
     esp_http_client_cleanup(cli);
     if (reason != NULL) {
-        heap_caps_free(buf);
+        if (buf != NULL) {
+            heap_caps_free(buf);
+        }
         return reason;
     }
-    *out_buf = buf;
+    *out = buf;
     *out_len = got;
+    return NULL;
+}
+
+static const char *download_source(const mi_req_t *r, uint8_t **out_buf, int *out_len)
+{
+    const char *reason = http_get(r->url, r->size, out_buf, out_len);
+    if (reason != NULL) {
+        return reason;
+    }
+    if (*out_len != r->size) {
+        ESP_LOGW(TAG, "got %d B, want %d B", *out_len, r->size);
+        heap_caps_free(*out_buf);
+        *out_buf = NULL;
+        *out_len = 0;
+        return "bad_size";
+    }
     return NULL;
 }
 
@@ -728,13 +864,20 @@ static void vm_teardown_locked(void)
     miniapp_screen_hide();
 }
 
-static const char *vm_build(const mi_req_t *r, const uint8_t *src, int len)
+static const char *vm_build_ex(const mi_req_t *r, const uint8_t *src, int len,
+                               const char *args_json, bool probe)
 {
+    s_cur_dir[0] = '\0';
+    (void)mi_store_dir(r->id, s_cur_dir, sizeof(s_cur_dir));
+
     lua_State *L = lua_newstate(mi_alloc, NULL);
     if (L == NULL) {
         return "oom";
     }
     open_controlled_libs(L);
+
+    /* ★ 官方语义：清单里的 args 作为全局 args 表注入 */
+    inject_args(L, args_json);
 
     /* ★ UTF-8 BOM 会让 Lua 第 1 行就报 `unexpected symbol near '<\239>'`，
      *   云端/编辑器产出的源码很可能带 BOM，编译前统一跳过。 */
@@ -743,15 +886,62 @@ static const char *vm_build(const mi_req_t *r, const uint8_t *src, int len)
         len -= 3;
     }
 
-    if (luaL_loadbufferx(L, (const char *)src, (size_t)len, "@miniapp", "t") != LUA_OK) {
+    /* ★ 2026-12-09：chunkname 必须是**真实脚本路径**（@/sdcard/apps/<id>/scripts/main.lua）。
+     *   生态包普遍用 debug.getinfo 的 source 字段反推自身目录（匹配以 @ 开头的路径），
+     *   再拼 package.path；写死 "@miniapp" 会让它们直接 assert "cannot resolve XXX path"。 */
+    char chunk[320];
+    {
+        mi_app_info_t info;
+        const char *entry = "scripts/main.lua";
+        if (mi_store_info(r->id, &info) && info.entry[0]) {
+            entry = info.entry;
+        }
+        snprintf(chunk, sizeof(chunk), "@%s/%s",
+                 s_cur_dir[0] ? s_cur_dir : "/littlefs/apps", entry);
+    }
+
+    if (luaL_loadbufferx(L, (const char *)src, (size_t)len, chunk, "t") != LUA_OK) {
         const char *msg = lua_tostring(L, -1);
         ESP_LOGE(TAG, "load failed: %s", msg != NULL ? msg : "?");
         lua_close(L);
         return "bad_source";
     }
 
+    /* ★ 2026-12-09：安装期只验证语法，绝不能执行顶层代码。
+     *   生态包顶层就是 while 主循环，probe 真跑会永久占住 runtime 任务。 */
+    if (probe) {
+        lua_close(L);
+        return NULL;
+    }
+
+    s_verdict[0] = '\0';
     s_present_cnt = 0;
     s_tick_err = 0;
+    s_claw_launched = false;
+
+    /* 生态包从 SD/littlefs 启动：sprite 常驻，给更大的预算 */
+    s_budget = r->from_store ? MI_LUA_BUDGET_CLAW : MI_LUA_BUDGET;
+
+    /* 应用目录已在上电时填好（见函数开头），这里不再重复设置 */
+
+    /* ★ 关键顺序：生态包（snake_game 等）顶层自带 while 主循环，
+     *   下面的 lua_pcall 会一直跑到应用退出才返回。若等到 pcall 之后再开
+     *   Page_Miniapp，页面永远起不来，屏幕就一直停在 APPS 列表（用户说的
+     *   “双击进去卡死”）。所以必须在 pcall 之前把页和当前 id 准备好。 */
+    if (PageManager_GetCurrent() != &Page_Miniapp) {
+        ESP_LOGI(TAG, "open miniapp page for %s (pre-run)", r->id);
+        PageManager_Load(&Page_Miniapp);
+    }
+    snprintf(s_cur_id, sizeof(s_cur_id), "%s", r->id);
+    snprintf(s_cur_ver, sizeof(s_cur_ver), "%s", r->version);
+    snprintf(s_cur_name, sizeof(s_cur_name), "%s", r->name);
+
+    /* ★ 2026-12-09：生态包的顶层就是 `while true do ... end` 主循环，
+     *   pcall 在应用整个生命周期里都不返回 —— runtime 任务（CPU0）没有让出点，
+     *   会把 IDLE0 饿到 5 s 超时，task_wdt 直接复位（现象：进游戏几秒就"卡死重启"）。
+     *   装一个计数钩子，每 5 万条 Lua 指令让出 1 tick：不改语义、不抛错，
+     *   开销在 0.1 ms 量级，但能保证 IDLE/看门狗/LVGL 都有机会跑。 */
+    lua_sethook(L, lua_tick_yield, LUA_MASKCOUNT, 50000);
 
     if (lua_pcall(L, 0, 0, 0) != LUA_OK) {   /* 顶层执行（只定义函数） */
         const char *msg = lua_tostring(L, -1);
@@ -760,40 +950,90 @@ static const char *vm_build(const mi_req_t *r, const uint8_t *src, int len)
         return "bad_source";
     }
 
+    /* ---- 双模式：on_tick = legacy 帧回调；无 on_tick = 生态自持主循环 ---- */
     lua_getglobal(L, "on_tick");
-    if (!lua_isfunction(L, -1)) {
-        lua_pop(L, 1);
-        ESP_LOGE(TAG, "on_tick missing");
-        lua_close(L);
-        return "bad_source";
-    }
+    bool legacy = lua_isfunction(L, -1);
     lua_pop(L, 1);
 
-    lua_getglobal(L, "on_start");
-    if (lua_isfunction(L, -1)) {
-        if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+    if (legacy) {
+        lua_getglobal(L, "on_start");
+        if (lua_isfunction(L, -1)) {
+            if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+                const char *msg = lua_tostring(L, -1);
+                ESP_LOGE(TAG, "on_start failed: %s", msg != NULL ? msg : "?");
+                lua_close(L);
+                return "bad_source";
+            }
+        } else {
+            lua_pop(L, 1);
+        }
+
+        /* 首帧：必须真的提交成功，否则屏幕全黑却回执"装好了" */
+        lua_getglobal(L, "on_tick");
+        lua_pushinteger(L, MI_TICK_MS);
+        if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
             const char *msg = lua_tostring(L, -1);
-            ESP_LOGE(TAG, "on_start failed: %s", msg != NULL ? msg : "?");
+            ESP_LOGE(TAG, "first tick failed: %s", msg != NULL ? msg : "?");
             lua_close(L);
             return "bad_source";
         }
+        if (s_present_cnt == 0) {
+            ESP_LOGE(TAG, "no screen.present() in first tick");
+            lua_close(L);
+            return "no_frame";
+        }
+        s_claw_mode = false;
     } else {
-        lua_pop(L, 1);
-    }
+        /* ---- 生态包：入口自己 while not exit do ... end ---- */
+        s_claw_mode = true;
+        lua_getglobal(L, "on_start");
+        if (!lua_isfunction(L, -1)) {
+            lua_pop(L, 1);
+            lua_getglobal(L, "main");
+            if (!lua_isfunction(L, -1)) {
+                lua_pop(L, 1);
+                lua_close(L);
+                s_claw_mode = false;
+                return "no_entry";
+            }
+        }
 
-    /* 首帧：必须真的提交成功，否则屏幕全黑却回执"装好了" */
-    lua_getglobal(L, "on_tick");
-    lua_pushinteger(L, MI_TICK_MS);
-    if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        ESP_LOGE(TAG, "first tick failed: %s", msg != NULL ? msg : "?");
+        if (probe) {
+            lua_pop(L, 1);          /* 安装期只验证“能编译”，不真的跑游戏 */
+            lua_close(L);
+            s_claw_mode = false;
+            return NULL;
+        }
+
+        /* 先把页开出来，Lua 循环里的 present 才有地方落 */
+        if (PageManager_GetCurrent() != &Page_Miniapp) {
+            PageManager_Load(&Page_Miniapp);
+        }
+        snprintf(s_cur_id, sizeof(s_cur_id), "%s", r->id);
+        snprintf(s_cur_ver, sizeof(s_cur_ver), "%s", r->version);
+        snprintf(s_cur_name, sizeof(s_cur_name), "%s", r->name);
+
+        bool stopped = false;
+        if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+            const char *msg = lua_tostring(L, -1);
+            stopped = (msg != NULL && strstr(msg, "stopped") != NULL);
+            if (!stopped) {
+                ESP_LOGE(TAG, "claw loop failed: %s", msg != NULL ? msg : "?");
+            }
+        }
         lua_close(L);
-        return "bad_source";
-    }
-    if (s_present_cnt == 0) {
-        ESP_LOGE(TAG, "no screen.present() in first tick");
-        lua_close(L);
-        return "no_frame";
+        s_claw_mode = false;
+        s_cur_id[0] = '\0';
+
+        if (!stopped) {
+            return "bad_source";
+        }
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":true,\"app\":\"%s\",\"version\":\"%s\",\"name\":\"%s\","
+                 "\"entry\":\"%s\",\"pkg\":false,\"claw\":true}",
+                 r->id, r->version, r->name, "launcher.json");
+        s_claw_launched = true;
+        return NULL;
     }
 
     /* 候选全部通过 → 原子切换 */
@@ -836,13 +1076,273 @@ static bool mi_wait_first_draw(uint32_t timeout_ms)
     return false;
 }
 
+/* 包内相对路径校验（与 miniapp_store.c 的 rel_ok 同规则，用于拼 URL 前拦截） */
+static bool rel_path_ok(const char *rel)
+{
+    if (rel == NULL || rel[0] == '\0' || rel[0] == '/' || strlen(rel) >= MI_APP_PATH_MAX) {
+        return false;
+    }
+    if (strstr(rel, "..") != NULL || strchr(rel, '\\') != NULL || strstr(rel, "//") != NULL) {
+        return false;
+    }
+    int segs = 1;
+    for (const char *p = rel; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20) {
+            return false;
+        }
+        if (c == '/') {
+            if (p[1] == '\0' || p[1] == '/') {
+                return false;
+            }
+            if (++segs > 4) {
+                return false;
+            }
+            continue;
+        }
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** 编译通过之后：开页 + 首帧屏障 + 回执。返回 false 表示已写 no_frame 并回退。 */
+static bool after_build_show(const mi_req_t *r, const char *entry, int size, bool pkg)
+{
+    ESP_LOGI(TAG, "%s %s (%s) lua_bytes=%u", pkg ? "installed(pkg)" : "installed",
+             r->id, r->name, (unsigned)s_lua_bytes);
+
+    if (PageManager_GetCurrent() != &Page_Miniapp) {
+        ESP_LOGI(TAG, "open miniapp page for %s", r->id);
+        PageManager_Load(&Page_Miniapp);
+    }
+
+    if (!mi_wait_first_draw(MI_FIRST_DRAW_MS)) {
+        ESP_LOGE(TAG, "page drew no frame in %d ms", MI_FIRST_DRAW_MS);
+        if (PageManager_GetCurrent() == &Page_Miniapp) {
+            PageManager_Back();      /* 撤掉画不出东西的空页 */
+        }
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"no_frame\",\"app\":\"%s\"}", r->id);
+        return false;
+    }
+
+    snprintf(s_verdict, sizeof(s_verdict),
+             "{\"ok\":true,\"app\":\"%s\",\"version\":\"%s\",\"name\":\"%s\","
+             "\"size\":%d,\"entry\":\"%s\",\"pkg\":%s}",
+             r->id, r->version, r->name, size,
+             entry != NULL ? entry : "scripts/main.lua", pkg ? "true" : "false");
+    return true;
+}
+
+static void do_install(const mi_req_t *r);
+
+/**
+ * v2 目录包安装：_metadata.json → 逐文件 → 校验 → 候选 VM → 原子切换 → 开页。
+ * 与官方商店 store_worker.lua 的流程一致（清单驱动、staging、rename、publish）。
+ */
+static void install_pkg(const mi_req_t *r)
+{
+    static mi_req_t s_pkg_req;         /* 不占 8KB 任务栈：清单里的 name/version 回填用 */
+
+    char meta_url[MI_URL_MAX + 18];
+    snprintf(meta_url, sizeof(meta_url), "%s/_metadata.json", r->url);
+
+    uint8_t *meta = NULL;
+    int meta_len = 0;
+    const char *reason = http_get(meta_url, MI_APP_MANIFEST_MAX, &meta, &meta_len);
+    if (reason != NULL) {
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}", reason, r->id);
+        return;
+    }
+
+    cJSON *root = cJSON_Parse((const char *)meta);
+    heap_caps_free(meta);
+    meta = NULL;
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"bad_manifest\",\"app\":\"%s\"}", r->id);
+        return;
+    }
+
+    cJSON *files = cJSON_GetObjectItemCaseSensitive(root, "files");
+    cJSON *jname = cJSON_GetObjectItemCaseSensitive(root, "name");
+    cJSON *jmeta = cJSON_GetObjectItemCaseSensitive(root, "file_meta");
+    cJSON *jtotal = cJSON_GetObjectItemCaseSensitive(root, "total_size");
+
+    bool ok = cJSON_IsArray(files) && cJSON_GetArraySize(files) > 0 &&
+              cJSON_GetArraySize(files) <= MI_APP_MAX_FILES;
+    if (ok && cJSON_IsString(jname) && jname->valuestring != NULL) {
+        ok = (strcmp(jname->valuestring, r->id) == 0);
+    }
+    if (ok && jmeta != NULL) {
+        ok = cJSON_IsObject(jmeta);
+    }
+    if (ok && jtotal != NULL) {
+        ok = cJSON_IsNumber(jtotal) && jtotal->valueint > 0 &&
+             jtotal->valueint <= MI_APP_MAX_PKG_BYTES;
+    }
+    if (!ok || !mi_pkg_begin(r->id)) {
+        cJSON_Delete(root);
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"bad_manifest\",\"app\":\"%s\"}", r->id);
+        return;
+    }
+
+    bool saw_launcher = false;
+    int total = 0;
+    for (int i = 0; ok && i < cJSON_GetArraySize(files); i++) {
+        cJSON *it = cJSON_GetArrayItem(files, i);
+        if (!cJSON_IsString(it) || it->valuestring == NULL ||
+            !rel_path_ok(it->valuestring)) {
+            ok = false;
+            reason = "bad_files";
+            break;
+        }
+        const char *rel = it->valuestring;
+        if (strcmp(rel, "launcher.json") == 0) {
+            saw_launcher = true;
+        }
+
+        char url[MI_URL_MAX + MI_APP_PATH_MAX + 4];
+        snprintf(url, sizeof(url), "%s/%s", r->url, rel);
+
+        uint8_t *buf = NULL;
+        int len = 0;
+        reason = http_get(url, MI_APP_MAX_BYTES, &buf, &len);
+        if (reason != NULL) {
+            break;
+        }
+
+        /* file_meta 扩展：逐文件 size/md5 校验（官方包没有，退化为只看下载成功） */
+        cJSON *fm = cJSON_GetObjectItemCaseSensitive(jmeta, rel);
+        if (cJSON_IsObject(fm)) {
+            cJSON *fsz = cJSON_GetObjectItemCaseSensitive(fm, "size");
+            cJSON *fmd = cJSON_GetObjectItemCaseSensitive(fm, "md5");
+            if (cJSON_IsNumber(fsz) && fsz->valueint != len) {
+                ESP_LOGW(TAG, "%s size %d != meta %d", rel, len, fsz->valueint);
+                heap_caps_free(buf);
+                reason = "bad_size";
+                break;
+            }
+            if (cJSON_IsString(fmd) && fmd->valuestring != NULL &&
+                !md5_matches(buf, len, fmd->valuestring)) {
+                ESP_LOGW(TAG, "%s md5 mismatch", rel);
+                heap_caps_free(buf);
+                reason = "bad_hash";
+                break;
+            }
+        }
+
+        if (!mi_pkg_write(r->id, rel, buf, len)) {
+            heap_caps_free(buf);
+            reason = "pkg_write";
+            break;
+        }
+        total += len;
+        heap_caps_free(buf);
+
+        if (total > MI_APP_MAX_PKG_BYTES) {
+            reason = "pkg_too_large";
+            break;
+        }
+    }
+    cJSON_Delete(root);
+
+    if (ok && reason == NULL && !saw_launcher) {
+        reason = "no_manifest";
+    }
+    if (reason != NULL) {
+        mi_pkg_abort(r->id);
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}", reason, r->id);
+        return;
+    }
+
+    /* 复检清单 + 取 entry（官方在这里校验 entry ∈ files、id==目录名） */
+    char entry[MI_APP_PATH_MAX] = {0};
+    char dname[MI_APP_NAME_MAX] = {0};
+    char ver[MI_APP_VER_MAX] = {0};
+    char args_json[512] = {0};
+    char err[32] = {0};
+    uint8_t *src = NULL;
+    int slen = 0;
+    if (!mi_pkg_entry(r->id, entry, sizeof(entry), &src, &slen,
+                      dname, sizeof(dname), ver, sizeof(ver),
+                      args_json, sizeof(args_json), err, sizeof(err))) {
+        mi_pkg_abort(r->id);
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}", err, r->id);
+        return;
+    }
+
+    /* ★ 能力预检（A）：生态包常 require("lvgl"/"storage"/"json"…)，本机没有。
+       在装机阶段就拒绝并给出 unsupported_module:xxx，别等装上再报 bad_source。 */
+    char merr[64] = {0};
+    if (!mi_pkg_check_modules(r->id, merr, sizeof(merr))) {
+        mi_pkg_abort(r->id);
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}",
+                 merr[0] ? merr : "bad_pkg", r->id);
+        return;
+    }
+
+    memset(&s_pkg_req, 0, sizeof(s_pkg_req));
+    s_pkg_req = *r;
+    snprintf(s_pkg_req.name, sizeof(s_pkg_req.name), "%s", dname[0] ? dname : r->id);
+    snprintf(s_pkg_req.version, sizeof(s_pkg_req.version), "%s", ver[0] ? ver : r->version);
+
+    /* 候选 VM：坏包不进仓库，port/收尾都与单文件安装一致 */
+    reason = vm_build_ex(&s_pkg_req, src, slen, args_json, true);
+    heap_caps_free(src);
+    if (reason != NULL) {
+        mi_pkg_abort(r->id);
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}", reason, r->id);
+        return;
+    }
+
+    if (!mi_pkg_commit(r->id, err, sizeof(err))) {
+        snprintf(s_verdict, sizeof(s_verdict),
+                 "{\"ok\":false,\"reason\":\"commit_%s\",\"app\":\"%s\"}", err, r->id);
+        return;
+    }
+
+    /* 装好即启动：走 store 路径（SD 就地跑 / littlefs 拷贝），生态包在这里才真正开跑 */
+    mi_req_t local = *r;
+    local.from_store = true;
+    local.pkg = false;
+    local.url[0] = '\0';
+    local.hash[0] = '\0';
+    local.size = 0;
+    do_install(&local);
+}
+
 static void do_install(const mi_req_t *r)
 {
     uint8_t *src = NULL;
     int len = 0;
 
+    s_stop_req = false;     /* 新启动：清掉上一页留下的退出请求 */
+
     ESP_LOGI(TAG, "%s %s %s (%d B)",
-             r->from_store ? "launch(local)" : "install(net)", r->id, r->version, r->size);
+             r->from_store ? "launch(local)" : (r->pkg ? "install(pkg)" : "install(net)"),
+             r->id, r->version, r->size);
+
+    if (!r->from_store && r->pkg) {
+        if (!miniapp_screen_init()) {
+            snprintf(s_verdict, sizeof(s_verdict),
+                     "{\"ok\":false,\"reason\":\"no_display\",\"app\":\"%s\"}", r->id);
+            return;
+        }
+        install_pkg(r);
+        return;
+    }
 
     if (!miniapp_screen_init()) {
         snprintf(s_verdict, sizeof(s_verdict),
@@ -874,12 +1374,33 @@ static void do_install(const mi_req_t *r)
         }
     }
 
-    reason = vm_build(r, src, len);
+    char args_json[512] = "{}";
+    if (r->from_store) {
+        (void)mi_store_args(r->id, args_json, sizeof(args_json));
+    }
+
+    /* 单文件安装（旧 /miniapp/deploy 链路）也做同一套预检 */
+    if (!r->from_store) {
+        char merr[64] = {0};
+        if (mi_src_check_require((const char *)src, len, merr, sizeof(merr)) != NULL) {
+            heap_caps_free(src);
+            snprintf(s_verdict, sizeof(s_verdict),
+                     "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}",
+                     merr[0] ? merr : "unsupported_module", r->id);
+            return;
+        }
+    }
+
+    reason = vm_build_ex(r, src, len, args_json, false);
     if (reason != NULL) {
         heap_caps_free(src);
         snprintf(s_verdict, sizeof(s_verdict),
                  "{\"ok\":false,\"reason\":\"%s\",\"app\":\"%s\"}", reason, r->id);
         return;
+    }
+    if (s_claw_launched) {
+        heap_caps_free(src);
+        return;         /* claw 包已在原地跑完，回执由 vm_build 写好了 */
     }
 
     if (!r->from_store) {
@@ -888,35 +1409,7 @@ static void do_install(const mi_req_t *r)
     }
     heap_caps_free(src);
 
-    ESP_LOGI(TAG, "installed %s (%s) lua_bytes=%u", r->id, r->name,
-             (unsigned)s_lua_bytes);
-
-    /* ★ A 阶段单应用独占：装好就进宿主页面（已在页内就别重复压栈） */
-    if (PageManager_GetCurrent() != &Page_Miniapp) {
-        ESP_LOGI(TAG, "open miniapp page for %s", r->id);
-        PageManager_Load(&Page_Miniapp);
-    }
-
-    /*
-     * ★ 首帧屏障（对齐例程 miniapp_ui_wait_frame）：
-     * 例程要"页面已 open 且首帧已 apply"才回成功，否则报
-     * failed to show miniapp frame。这里等价地等 draw_count 增长，
-     * 证明 DRAW_MAIN 真把这一帧画到屏上 —— 否则 ok:true 只代表"压栈了"，
-     * 屏幕可能还是黑的（之前就吃过这个假回执）。
-     */
-    if (!mi_wait_first_draw(MI_FIRST_DRAW_MS)) {
-        ESP_LOGE(TAG, "page drew no frame in %d ms", MI_FIRST_DRAW_MS);
-        if (PageManager_GetCurrent() == &Page_Miniapp) {
-            PageManager_Back();      /* 撤掉画不出东西的空页 */
-        }
-        snprintf(s_verdict, sizeof(s_verdict),
-                 "{\"ok\":false,\"reason\":\"no_frame\",\"app\":\"%s\"}", r->id);
-        return;
-    }
-
-    snprintf(s_verdict, sizeof(s_verdict),
-             "{\"ok\":true,\"app\":\"%s\",\"version\":\"%s\",\"name\":\"%s\",\"size\":%d}",
-             r->id, r->version, r->name, len);
+    (void)after_build_show(r, "app.lua", len, false);
 }
 
 /* ============================================================
@@ -924,17 +1417,24 @@ static void do_install(const mi_req_t *r)
  * ============================================================ */
 
 /* ★ 2026-11-29：兼容"老式"回调 on_button_click(name)。
- * 云端模型写出来的应用大量用 on_button_click，而固件原本只给 input.pop()。
- * 两种风格并存：定义了 on_button_click 就由这里派发（消费掉单击事件）；
- * 没定义就把事件留在环里，应用自己 input.pop() 取。 */
+ * 2026-12-01：新增官方风格 on_button(k, e)，k=0 SET / 1 MODE / 2 VOL- / 3 VOL+。
+ *   · 定义了 on_button 就只走新接口（应用自己决定怎么用 e）；
+ *   · 只定义 on_button_click 的老应用行为不变（收字符串名）；
+ *   · 两者都没定义就把事件留在环里，应用自己 input.pop() 取。 */
 static void dispatch_button_click(lua_State *L)
 {
-    lua_getglobal(L, "on_button_click");
-    if (!lua_isfunction(L, -1)) {
-        lua_pop(L, 1);
-        return;                       /* 让 input.pop 自己取，别抢 */
-    }
+    lua_getglobal(L, "on_button");
+    bool has_v2 = lua_isfunction(L, -1);
     lua_pop(L, 1);
+
+    if (!has_v2) {
+        lua_getglobal(L, "on_button_click");
+        if (!lua_isfunction(L, -1)) {
+            lua_pop(L, 1);
+            return;                       /* 让 input.pop 自己取，别抢 */
+        }
+        lua_pop(L, 1);
+    }
 
     static const char *const names[] = { "set", "mode", "vol_down", "vol_up" };
     int packed = 0;
@@ -944,16 +1444,31 @@ static void dispatch_button_click(lua_State *L)
         if (evt != 2 || id < 0 || id >= 4) {
             continue;                 /* 只派发单击，按下/抬起不打扰应用 */
         }
-        lua_getglobal(L, "on_button_click");
-        if (!lua_isfunction(L, -1)) {
-            lua_pop(L, 1);
-            return;
-        }
-        lua_pushstring(L, names[id]);
-        if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
-            const char *msg = lua_tostring(L, -1);
-            ESP_LOGE(TAG, "on_button_click error: %s", msg != NULL ? msg : "?");
-            lua_pop(L, 1);
+        if (has_v2) {
+            lua_getglobal(L, "on_button");
+            if (!lua_isfunction(L, -1)) {
+                lua_pop(L, 1);
+                return;
+            }
+            lua_pushinteger(L, id);
+            lua_pushinteger(L, evt);
+            if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+                const char *msg = lua_tostring(L, -1);
+                ESP_LOGE(TAG, "on_button error: %s", msg != NULL ? msg : "?");
+                lua_pop(L, 1);
+            }
+        } else {
+            lua_getglobal(L, "on_button_click");
+            if (!lua_isfunction(L, -1)) {
+                lua_pop(L, 1);
+                return;
+            }
+            lua_pushstring(L, names[id]);
+            if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+                const char *msg = lua_tostring(L, -1);
+                ESP_LOGE(TAG, "on_button_click error: %s", msg != NULL ? msg : "?");
+                lua_pop(L, 1);
+            }
         }
     }
 }
@@ -1041,6 +1556,12 @@ static void miniapp_task(void *arg)
             continue;
         }
         tick_once();
+        /* 5 KB 栈是"能塞进 largest 洞"的最大值，必须盯水位：低于 512 B 就是快溢出了 */
+        static uint32_t wm_n;
+        if ((++wm_n % 500u) == 0u) {
+            ESP_LOGI(TAG, "[stack] miniapp hwm=%u B",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        }
         vTaskDelay(pdMS_TO_TICKS(MI_TICK_MS));
     }
 }
@@ -1066,20 +1587,30 @@ esp_err_t miniapp_runtime_start(void)
     if (s_mtx == NULL || s_req_q == NULL || s_done == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    /* ★ 内部 RAM 栈（不是 PSRAM）：落盘走 flash，PSRAM 栈会触发
-     *   cache_disable 的栈合理性断言。8 KB 实测够用；12 KB 在 AFE 起来后
-     *   经常连一块连续 internal 都拿不到（task create failed → 应用再也打不开）。 */
-    if (xTaskCreate(miniapp_task, "miniapp", MI_TASK_STACK, NULL, 4,
-                    &s_task) != pdPASS) {
-        ESP_LOGE(TAG, "task create failed (%d B internal)", MI_TASK_STACK);
-        s_task = NULL;
-        /* 关键：队列留着会永远"满"，后续 launch 一律 busy —— 收掉重来 */
+    /* ★★ 2026-12-10 定稿：**静态创建 + 栈放 .bss（内部 RAM）**。
+     *   上一版把栈放 PSRAM，开机确实活下来了，但一 `launch` 小应用就复现硬断言：
+     *     assert: spi_flash_disable_interrupts_caches_and_other_cpu
+     *             cache_utils.c:114 (esp_task_stack_is_sane_cache_disabled())
+     *   原因是禁区比"不写 flash"更大：**读也炸**。littlefs 的 launcher/脚本/字库
+     *   走 esp_partition_read，同样要关 cache —— 关 cache 那一刻 IDF 会检查
+     *   "当前任务栈是否在内部 RAM"，在 PSRAM 上直接 assert。
+     *   ⇒ 本任务必须内部栈；改用 .bss 静态栈，仍然零 heap 分配、不切碎堆。
+     *   代价：.bss 里固定 8 KB（总量与以前动态分配一样，只是提前到链接期）。 */
+    memset(s_mi_stack, 0, MI_TASK_STACK);
+    s_stack_psram = false;
+    s_task = xTaskCreateStaticPinnedToCore(miniapp_task, "miniapp",
+                                           MI_TASK_STACK / sizeof(StackType_t),
+                                           NULL, 4, s_mi_stack, &s_mi_tcb,
+                                           tskNO_AFFINITY);
+    if (s_task == NULL) {
+        ESP_LOGE(TAG, "task create failed (%d B)", MI_TASK_STACK);
         vQueueDelete(s_req_q);
         s_req_q = NULL;
         vSemaphoreDelete(s_done);
         s_done = NULL;
         return ESP_ERR_NO_MEM;
     }
+    ESP_LOGI(TAG, "task up: %d B stack in BSS (internal, flash-safe)", MI_TASK_STACK);
     return ESP_OK;
 }
 
@@ -1091,6 +1622,18 @@ esp_err_t miniapp_runtime_install(const char *id, const char *version,
 {
     if (id == NULL || url == NULL || hash == NULL || verdict == NULL) {
         return ESP_ERR_INVALID_ARG;
+    }
+    /* ★ 2026-12-09：栈在 PSRAM 时禁止走安装 —— 安装必然 fwrite 落盘 littlefs，
+     *   flash 擦写窗口内 PSRAM 栈不可访问 → cache_disable 断言/复位。
+     *   明确回 no_support，让上层（Web/MCP）看到原因而不是崩掉。
+     *   TODO：主线稳定后把落盘交给"内部栈写盘任务"再放开安装。 */
+    if (s_stack_psram) {
+        if (verdict != NULL && verdict_cap > 0) {
+            snprintf(verdict, verdict_cap,
+                     "{\"ok\":false,\"reason\":\"no_support:miniapp_stack_in_psram\"}");
+        }
+        ESP_LOGW(TAG, "install rejected: runtime stack lives in PSRAM");
+        return ESP_ERR_NOT_SUPPORTED;
     }
     if (size <= 0 || size > MI_MAX_SRC || strlen(url) >= MI_URL_MAX) {
         return ESP_ERR_INVALID_SIZE;
@@ -1120,6 +1663,68 @@ esp_err_t miniapp_runtime_install(const char *id, const char *version,
 
     if (timeout_ms == 0) {
         timeout_ms = 15000;
+    }
+    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        snprintf(verdict, verdict_cap, "{\"ok\":false,\"reason\":\"timeout\"}");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    snprintf(verdict, verdict_cap, "%s", s_verdict);
+    return ESP_OK;
+}
+
+static bool mi_id_ok(const char *id)
+{
+    if (id == NULL || id[0] == '\0' || strlen(id) >= 64) {
+        return false;
+    }
+    for (const char *p = id; *p; p++) {
+        bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                  (*p >= '0' && *p <= '9') || *p == '_' || *p == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+esp_err_t miniapp_runtime_install_pkg(const char *id, const char *version,
+                                      const char *name, const char *base_url,
+                                      int total_size,
+                                      char *verdict, size_t verdict_cap,
+                                      uint32_t timeout_ms)
+{
+    if (id == NULL || base_url == NULL || verdict == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!mi_id_ok(id) || strlen(base_url) >= MI_URL_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (total_size > MI_APP_MAX_PKG_BYTES || total_size < 0) {
+        snprintf(verdict, verdict_cap, "{\"ok\":false,\"reason\":\"too_large\"}");
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (miniapp_runtime_start() != ESP_OK) {
+        snprintf(verdict, verdict_cap, "{\"ok\":false,\"reason\":\"oom\"}");
+        return ESP_FAIL;
+    }
+
+    mi_req_t *req = &s_install_req;
+    memset(req, 0, sizeof(*req));
+    snprintf(req->id, sizeof(req->id), "%s", id);
+    snprintf(req->version, sizeof(req->version), "%s", version != NULL ? version : "1");
+    snprintf(req->name, sizeof(req->name), "%s", name != NULL ? name : id);
+    snprintf(req->url, sizeof(req->url), "%s", base_url);
+    req->size = total_size;
+    req->pkg = true;
+
+    if (xQueueSend(s_req_q, req, 0) != pdPASS) {
+        snprintf(verdict, verdict_cap, "{\"ok\":false,\"reason\":\"busy\"}");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (timeout_ms == 0) {
+        timeout_ms = 25000;
     }
     if (xSemaphoreTake(s_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
         snprintf(verdict, verdict_cap, "{\"ok\":false,\"reason\":\"timeout\"}");

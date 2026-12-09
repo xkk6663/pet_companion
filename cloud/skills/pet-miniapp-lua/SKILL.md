@@ -1,17 +1,23 @@
 ---
 name: pet-miniapp-lua
-description: 为 ESP32-S31-Korvo-1 桌面宠物写 Lua 小应用（800×480 触摸屏，SET=暂停 / MODE=退出 / VOL±=系统音量）。当用户要“一句话生成一个游戏/工具/小动画”“装到设备上玩”时使用；产出必须是单文件 Lua 源码，并遵守本文的键位、性能与首帧约束。
+description: 为 ESP32-S31-Korvo-1 桌面宠物写 Lua 小应用（800×480 触摸屏，SET=暂停 / MODE=退出 / VOL±=系统音量）。当用户要“一句话生成一个游戏/工具/小动画”“装到设备上玩”时使用；产出一段 Lua 源码（安装时即包内 scripts/main.lua），launcher.json 与 _metadata.json 由云端按 ESP-Claw 官方 App 包格式自动生成，并遵守本文的键位、性能与首帧约束。
 ---
 
 # 写一个能跑起来的 Lua 小应用
 
 设备是 ESP32-S31，800×480 触摸屏 + 扬声器，四键：SET / MODE / VOL- / VOL+。
-Lua 运行在设备本地，**单文件、无文件读写、无网络、无 require**，每 20ms 调一次 `on_tick(dt)`。
+Lua 运行在设备本地，**单脚本、无文件读写、无网络、无 require**，每 20ms 调一次 `on_tick(dt)`。
+安装包遵循 **ESP-Claw 官方 App 包**：`<id>/{launcher.json, scripts/main.lua, assets/}`。
+**你只写 `scripts/main.lua` 这一段源码**；`launcher.json`（含 display_name/catalog/args）与
+`_metadata.json` 由云端生成，不要手写、也不要自己写多文件。
 
 ## 硬规则（违反就会被拒装或黑屏）
 
 1. **`on_tick` 必须是全局函数**（`function on_tick(dt)`），不能写 `local function on_tick`。
-   可选钩子同理：`on_start()`、`on_button_click(k,e)`、`on_touch(x,y,e)` 都必须全局。
+   可选钩子同理，也必须全局：
+   - `on_button(k, e)`（推荐）：`k` 0=SET 1=MODE 2=VOL- 3=VOL+，`e` 0=按下 1=抬起 2=单击 3=双击 4=长按结束；
+   - `on_button_click(name)`（老写法，仍兼容）：`name` 为 `"set"` / `"mode"` / `"vol_down"` / `"vol_up"`；
+   - `on_touch(x, y, e)`。
 2. **第一次 `on_tick` 必须已经 `screen.present()`**：设备用首帧判断“装成功了没有”，
    首帧不 present 会直接回 `no_frame` 并拒绝启动。
    做法：把刷新累加器初值给大（`acc = 1000`），第一 tick 立即画一帧，别等 33ms。
@@ -29,6 +35,8 @@ Lua 运行在设备本地，**单文件、无文件读写、无网络、无 requ
    建议 30fps（`if acc >= 33 then acc = 0; draw() end`）。
 9. 源码建议 ≤ 8KB（硬上限 64KB）。
 10. 不要用 `io` / `os` / `package` / `require` / `debug` / `coroutine`，这些库没开。
+    写 `require("lvgl")` 这类会在**安装阶段**就被设备拒绝（回执 `unsupported_module:lvgl`）；
+    从乐鑫生态拉来的、依赖 lvgl / storage / json / thread 的包同理，不要照搬，要改成 screen API。
 
 ## API（只有这些，别猜）
 
@@ -141,9 +149,12 @@ end
 
 ## 装机
 
-- 云端：插件工具 `pet_miniapp_build`（或网关 `POST /miniapp/deploy`，body：
-  `{"session_id","id","version","name","code"}`）→ 网关落盘 → 设备下载校验 MD5 → 安装并启动。
-- 本地自检：`POST /api/miniapp/install?id=&name=&version=`，body 直接是 Lua 源码。
-- 设备清单：`GET /api/miniapp/list`；启动：`POST /api/miniapp/launch?id=`。
+- 云端（v2，默认）：插件工具 `pet_miniapp_build` → `POST /apps/deploy`
+  `{"session_id","id","version","name","description","files":[{"path":"scripts/main.lua","text":code}]}`
+  → 网关生成 `launcher.json` + `_metadata.json` → 设备拉清单、逐文件下载、原子切换。
+- 云端（legacy）：`POST /miniapp/deploy`（单文件 `<id>-<ver>.lua` + `miniapp_install`），仅回退时用。
+- 本地自检：`POST /api/apps/install?id=&name=&version=`，body 直接是 Lua 源码；
+  或 body 传包安装 JSON `{"id","base_url","size"}`。
+- 设备清单：`GET /api/apps/list`（别名 `/api/miniapp/list`）；启动：`POST /api/apps/launch?id=`。
 
 完整 API 表、字号规则、性能细节见仓库 `docs/开发文档/S12_小应用Lua_API与生成规范.md`。

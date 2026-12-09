@@ -22,6 +22,10 @@
 #include "middleware/mem_diag.h"
 #include "mcu_ringbuf.h"
 #include "esp_timer.h"
+/* ★ 2026-12-10：本任务只 fopen("rb") 读 WAV + 写 codec，**从不写 flash** ⇒ 栈搬 PSRAM。
+ *   读盘不受影响：别人写 flash 时 IDF 会停另一核，这里不会在 cache 关闭窗口里取栈。
+ *   判据全文见 platform/task_ext.h。 */
+#include "platform/task_ext.h"
 
 static const char *TAG = "AUDIO_SVC";
 
@@ -104,9 +108,11 @@ void audio_service_init(void)
     ringbuffer_init(&play_rb, play_rb_pool, BUFFER_SIZE);
 
     /* 常驻音频任务（栈 8KB：WAV 头 + 采样信息 + 命令缓冲都在栈帧里） */
-    /* 栈收缩（2026-09-26 水位法）：实测峰值 756 B，2048 = 2.7x 余量 */
-    BaseType_t ok = xTaskCreate(audio_task, "audio_task", 2048, NULL, 6, NULL);
-    MEM_FAIL_FAST(ok == pdPASS, TAG, "xTaskCreate(audio_task, 2048)", 2048);
+    /* 栈收缩（2026-09-26 水位法）：实测峰值 756 B，2048 = 2.7x 余量；
+     * 2026-12-10 起这 2 KB 也不再占内部 RAM（改 PSRAM 栈）。 */
+    if (task_ext_create(audio_task, "audio_task", 2048, NULL, 6, tskNO_AFFINITY) == NULL) {
+        MEM_FAIL_FAST(false, TAG, "task_ext_create(audio_task, 2048)", 2048);
+    }
     ESP_LOGI(TAG, "audio_service ready");
 }
 

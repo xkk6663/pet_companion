@@ -53,3 +53,27 @@ lv_indev_t *disp_input_dev(void);
  * @return ESP_OK / ESP_ERR_NOT_SUPPORTED（非 RGB 面板）
  */
 esp_err_t disp_fb_get(void **fb0, void **fb1);
+
+/* ── 触摸自检（串口 shell / 无线时用） ───────────────────────────── */
+
+/** indev 已读到的次数（>0 说明 LVGL 确实在读触摸，0 说明读这条链断了）。 */
+uint32_t port_display_touch_reads(void);
+
+/** 打印触摸控制器寄存器（0x8140 产品 ID / 0x814E 状态 / 0x8040 命令），
+ *  用于分辨"面板没上报"和"I²C 读失败"。 */
+void port_display_touch_dump(void);
+
+/** 给触摸控制器发"退出睡眠/恢复扫描"（0x8040=0 + 清 0x814E），
+ *  用于面板被前一次异常掉电/半复位锁住后原地恢复。 */
+void port_display_touch_wake(void);
+
+/** 读配置区 0x8047..0x8100：版本/分辨率/触点数/校验和/0x8100 生效标志。
+ *  产品 ID 能读、状态恒 0 时，先看这里判断配置区是否加载。 */
+void port_display_touch_cfg(void);
+
+/** 高频轮询 0x814E 共 ms 毫秒（真人按住屏幕时跑），返回命中（有点）帧数。 */
+uint32_t port_display_touch_scan(int ms);
+
+/** 裸驱动开关：绕过 esp_lcd_touch，直接把 0x814E/0x8150 的点喂 LVGL。
+ *  用来把"面板没报点"与"驱动层丢了点"分开。 */
+void port_display_touch_raw(bool on);

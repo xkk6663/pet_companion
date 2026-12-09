@@ -9,7 +9,7 @@
  * 与例程 miniapp_ui.cc 对应，但落在本工程的 page_manager 上：
  *   create  → 全屏根对象 + DRAW_MAIN 绘制回调 + 30ms 上屏 timer + 按键接管
  *   destroy → 归还按键通道、通知运行时可回收 VM、删根对象
- *   退出     → SET 按住 ≥3 s（走 button_service 现成的长按通道）
+ *   退出     → **MODE 键（唯一退出方式）**（2026-12-09 用户拍板：删掉 SET 长按 3 s 的备用通道）
  *
  * 纪律：这个文件只在 LVGL 线程跑；Lua 永远在 miniapp_task 里跑，两边只通过
  *       miniapp_screen 的双缓冲场景交接。
@@ -38,27 +38,44 @@ static lv_obj_t   *s_surface;   /* 真正挂 DRAW_MAIN 的全屏子对象（例�
                                   * screen 根对象本身不参与 DRAW_MAIN 事件） */
 static lv_timer_t *s_timer;
 static volatile bool s_exit_req;
+static int s_last_fps;   /* 供串口 shell 的 fps 命令读 */
+static int64_t s_inv_px; /* 本统计窗口内实际发出 invalidate 的总像素（诊断"只刷一角"用） */
 
-#define MI_FRAME_MIN_MS  26            /* ~38 FPS：跟手与 CPU 的折中 */
+#define MI_FRAME_MIN_MS  24            /* ~40 FPS 上限：留出 IDLE0 的空转，避免 task_wdt */
 
-/* ---- SET 长按 3s → 退出（iot_button 任务上下文：只置标志） ---- */
-static void on_long_exit(void)
-{
-    s_exit_req = true;
-}
-
-/* ---- Lua app.exit() / MODE 键 → 退出（miniapp 任务上下文：同样只置标志） ---- */
+/* ---- Lua app.exit() / MODE 键 → 退出（miniapp / LVGL 上下文：同样只置标志） ----
+ * ★ 2026-12-09 用户拍板：**SET 长按 3 s 退出通道已删除**，MODE 是唯一退出键。
+ *   原来的 on_long_exit 挂在 button_service_set_set_long_cb() 上，现已解绑；
+ *   这样 SET 的在应用内只剩"投给 Lua"一种语义，行为不再随长按时长分叉。 */
 static void on_app_exit(void)
 {
     s_exit_req = true;
 }
 
 /* ---- 应用独占前台：所有按键都投给 Lua 应用，不再转给桌宠浮窗 ----
- * 键位约定（产品定版）：SET=暂停/继续、MODE=app.exit()、VOL± 仍是系统音量。
- * 浮窗此时已 suspend，再喂给它只会误触发语音动作。 */
+ * 键位约定（产品定版，2026-12-09 用户拍板）：
+ *   **MODE = 所有小应用的统一退出键**（不再看应用里自绘的"退出"按钮，
+ *     也不分内置/生态包）；SET/VOL± 仍投给应用，SET 长按 = 普通长按事件。 */
 static void key_cb(btn_id_t id, btn_evt_t evt)
 {
+    if (id == BTN_ID_MODE &&
+        (evt == BTN_EVT_PRESS_DOWN || evt == BTN_EVT_SINGLE_CLICK)) {
+        s_exit_req = true;
+        return;
+    }
     miniapp_input_push((int)id, (int)evt);
+}
+
+/* ---- 串口注入用：走和真按键同一条路径（否则测不出 MODE 退出） ----
+ * port_shell 的 `key k e` 以前直接 miniapp_input_push，绕过了下面的 key_cb，
+ * 导致"生态包 MODE 退出"这段逻辑在串口闭环里根本测不到。 */
+void page_miniapp_key_inject(int id, int evt)
+{
+    if (s_root == NULL) {
+        miniapp_input_push(id, evt);      /* 页没开：保持老语义 */
+        return;
+    }
+    key_cb((btn_id_t)id, (btn_evt_t)evt);
 }
 
 /* ---- 触摸：轮询面板触摸 indev，投给 Lua 的 touch.pop() ----
@@ -108,7 +125,49 @@ static void miniapp_draw_cb(lv_event_t *e)
     if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) {
         return;
     }
+    int64_t t0 = esp_timer_get_time();
     miniapp_screen_render(lv_event_get_layer(e));
+    int64_t dt = esp_timer_get_time() - t0;
+
+    /* 串口 FPS 统计：没有局域网也能判断"卡顿"到底几帧 */
+    static uint32_t s_frames;
+    static int64_t s_t0;
+    static int64_t s_rend_us;    /* 本窗口内 render 总耗时 */
+    static int64_t s_dirty_px;   /* 本窗口内脏区总像素 */
+    s_frames++;
+    s_rend_us += dt;
+    s_dirty_px += (int64_t)miniapp_screen_last_dirty_px();
+    int64_t now = esp_timer_get_time();
+    if (s_t0 == 0) {
+        s_t0 = now;
+    } else if (now - s_t0 >= 2000000) {
+        int fps = (int)((int64_t)s_frames * 1000000 / (now - s_t0));
+        s_last_fps = fps;
+        int cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+        miniapp_screen_last_clip(&cx1, &cy1, &cx2, &cy2);
+        int bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
+        miniapp_screen_last_buf(&bx1, &by1, &bx2, &by2);
+        /* ★ 2026-12-10 分段：bg=擦底色 sh=图元重放 tx=文本（us 累计 → ms/帧） */
+        int64_t us_bg = 0, us_sh = 0, us_tx = 0;
+        miniapp_screen_take_draw_us(&us_bg, &us_sh, &us_tx);
+        double nfr = (double)(s_frames ? s_frames : 1);
+        ESP_LOGI(TAG, "fps=%d (%u frames / %lld ms) render=%.1fms/frame dirty=%lldpx/frame shapes=%d drawn=%d clip=(%d,%d)-(%d,%d) buf=(%d,%d)-(%d,%d) inv=%lldpx present=%u take=%u seg[bg=%.1f sh=%.1f tx=%.1f]us_shape",
+                 fps, (unsigned)s_frames, (long long)((now - s_t0) / 1000),
+                 (double)s_rend_us / 1000.0 / nfr,
+                 (long long)(s_dirty_px / (s_frames ? s_frames : 1)),
+                 miniapp_screen_shape_count(), miniapp_screen_last_drawn(),
+                 cx1, cy1, cx2, cy2, bx1, by1, bx2, by2,
+                 (long long)(s_inv_px / (s_frames ? s_frames : 1)),
+                 (unsigned)miniapp_screen_present_count(),
+                 (unsigned)miniapp_screen_taken_count(),
+                 (double)us_bg / 1000.0 / nfr, (double)us_sh / 1000.0 / nfr, (double)us_tx / 1000.0 / nfr,
+                 (double)us_sh / nfr / (double)(miniapp_screen_last_drawn() ? miniapp_screen_last_drawn() : 1));
+        s_frames = 0;
+        s_rend_us = 0;
+        s_dirty_px = 0;
+        s_inv_px = 0;
+        s_t0 = now;
+    }
 }
 
 static void page_tick_cb(lv_timer_t *t)
@@ -117,7 +176,7 @@ static void page_tick_cb(lv_timer_t *t)
     if (s_exit_req) {
         s_exit_req = false;
         if (PageManager_GetCurrent() == &Page_Miniapp) {
-            ESP_LOGI(TAG, "exit requested (MODE / app.exit() / SET long-press)");
+            ESP_LOGI(TAG, "exit requested (MODE / app.exit())");
             PageManager_Back();
         }
         return;
@@ -136,11 +195,18 @@ static void page_tick_cb(lv_timer_t *t)
     lv_area_t a;
     bool full = false;
     if (miniapp_screen_take_dirty(&a, &full)) {
+        int64_t w = (int64_t)(a.x2 - a.x1 + 1);
+        int64_t h = (int64_t)(a.y2 - a.y1 + 1);
+        if (w > 0 && h > 0) {
+            s_inv_px += w * h;
+        }
         if (full) {
             lv_obj_invalidate(s_surface);
         } else {
             lv_obj_invalidate_area(s_surface, &a);
         }
+        /* 让 IDLE0 至少跑一次：连续满负荷重绘会把空闲任务饿到 task_wdt */
+        vTaskDelay(1);
     }
 }
 
@@ -189,9 +255,9 @@ static lv_obj_t *mini_create(lv_obj_t *parent)
         ESP_LOGI(TAG, "camera preview stopped for miniapp");
     }
 
-    /* 长按通道：先摘屏保，再挂"退出小应用"；单击通道：吞 SET、转发其它 */
+    /* 按键通道：MODE = 统一退出（SET 长按通道已按用户要求删除，这里显式解绑） */
     page_main_enable_screensaver_key(false);
-    button_service_set_set_long_cb(on_long_exit);
+    button_service_set_set_long_cb(NULL);
     button_service_set_evt_cb(key_cb);
     miniapp_runtime_set_exit_cb(on_app_exit);
     /* VOL+/VOL- 保持全局音量键：小应用内也能调音量（不拦截、不改写） */
@@ -236,6 +302,11 @@ static void mini_destroy(lv_obj_t *page)
     /* 通知运行时：页面已关，回收 VM / 清场景 */
     miniapp_runtime_page_closed();
     ESP_LOGI(TAG, "page destroyed");
+}
+
+int page_miniapp_last_fps(void)
+{
+    return s_last_fps;
 }
 
 const Page_t Page_Miniapp = {

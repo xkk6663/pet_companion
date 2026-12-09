@@ -22,6 +22,7 @@ function on_tick(dt)
     while true do
         local k, e = input.pop()
         if k == nil then break end
+        if k == 1 and e == 0 then app.exit() end   -- MODE：统一的退出键
         k_id, k_evt = k, e
         k_cnt = k_cnt + 1
     end

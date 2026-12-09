@@ -55,6 +55,8 @@
 #include "breath_sync.h"
 #include "platform/board_map.h"
 #include "platform/port_time.h"
+/* 栈放 PSRAM：纯 RMT 刷新，无 flash 写（2 KB 从内部 RAM 让出） */
+#include "platform/task_ext.h"
 
 static const char *TAG = "LED_SVC";
 
@@ -364,7 +366,7 @@ void led_service_init(void)
         return;
     }
     /* 栈 2048：整型呼吸计算 + gettimeofday + RMT 调用，无大缓冲；原实现峰值 656 B */
-    if (xTaskCreate(led_task, "led_task", 2048, NULL, 5, NULL) != pdPASS) {
+    if (task_ext_create(led_task, "led_task", 2048, NULL, 5, tskNO_AFFINITY) == NULL) {
         ESP_LOGE(TAG, "led task create failed");
     }
 

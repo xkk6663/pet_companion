@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import struct
 import subprocess
 import time
@@ -1717,6 +1718,322 @@ async def miniapp_deploy(payload: dict, request: Request):
             "data": res.get("data", ""), "timeout": bool(res.get("timeout"))}
 
 
+# ---------------------------------------------------------------- App 包（ESP-Claw 官方格式）
+# 与固件 miniapp_store.c / 官方 app-package-spec.md 对齐：
+#   落盘：static/apps/<id>/{launcher.json, scripts/, assets/}
+#   清单：static/apps/<id>/_metadata.json（files[] + file_meta{size,md5} + total_size）
+#   设备：拉 _metadata.json → 逐文件下载到 staging → 校验 launcher.json → 原子切换
+#
+# ★ 与旧 /miniapp/* 的关系：旧接口保留（单文件 <id>-<ver>.lua + miniapp_install），
+#   新接口 apps/* 是目录包，设备用 apps_install 动作；两者并存，互不影响。
+APPS_DIR = Path(CONFIG["static_dir"]) / "apps"
+APPS_HISTORY = APPS_DIR / ".history"
+APPS_TMP = APPS_DIR / ".tmp"
+for _d in (APPS_DIR, APPS_HISTORY, APPS_TMP):
+    _d.mkdir(parents=True, exist_ok=True)
+
+APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")   # 云端强制小写（设备端放宽到官方大小写规则）
+APP_REL_RE = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+){0,3}$")
+APP_MAX_FILES = 16
+APP_MAX_FILE_BYTES = 64 * 1024
+APP_MAX_PKG_BYTES = 96 * 1024
+APP_MANIFEST_MAX = 4096
+APP_REQUIRES = ["screen", "touch", "input", "sound"]
+# 本机（pet_companion 固件）真正注册进 Lua 的模块；其余一律算"生态侧能力"，设备端会在装机时拒绝
+APP_SUPPORTED_MODULES = {"screen", "input", "touch", "sound", "app",
+                         "table", "string", "math", "utf8", "_G"}
+REQ_RE = re.compile(r"""(?<![\w.])require\s*\(\s*['"]([^'"\s]+)['"]""")
+
+
+def _scan_requires(files: dict) -> list:
+    """扫包内 .lua 里的直接 require("x")，用于把 requires 声明写准。
+
+    注意：这里不排除 pcall(require, ...)，软依赖也如实声明——它只是提示，
+    不阻断发布；设备侧预检会区分硬依赖和软依赖。
+    """
+    found: list = []
+    for rel, raw in files.items():
+        if not rel.endswith(".lua"):
+            continue
+        text = raw.decode("utf-8", "replace")
+        for m in REQ_RE.finditer(text):
+            name = m.group(1)
+            if name not in found:
+                found.append(name)
+    return found
+
+
+
+def _app_rel_ok(rel: str) -> bool:
+    return bool(rel) and len(rel) <= 95 and bool(APP_REL_RE.match(rel)) and ".." not in rel
+
+
+def _app_collect_files(payload: dict) -> dict:
+    """把请求里的 files 归一成 {相对路径: bytes}；允许只给 code（自动包成单脚本）。"""
+    items = payload.get("files")
+    if not isinstance(items, list) or not items:
+        code = payload.get("code")
+        if isinstance(code, str) and code.strip():
+            items = [{"path": "scripts/main.lua", "text": code}]
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="files 必填（或给 code 单脚本）")
+
+    out: dict = {}
+    for it in items:
+        if not isinstance(it, dict):
+            raise HTTPException(status_code=400, detail="files[] 必须是对象")
+        rel = str(it.get("path") or "").strip()
+        if not _app_rel_ok(rel):
+            raise HTTPException(status_code=400, detail=f"非法包内路径: {rel!r}")
+        if "base64" in it:
+            try:
+                raw = base64.b64decode(str(it["base64"]), validate=True)
+            except Exception:
+                raise HTTPException(status_code=400, detail=f"{rel}: base64 解码失败")
+        else:
+            text = it.get("text", it.get("content"))
+            if not isinstance(text, str):
+                raise HTTPException(status_code=400, detail=f"{rel}: 需要 text 或 base64")
+            raw = text.encode("utf-8")
+        if not raw:
+            raise HTTPException(status_code=400, detail=f"{rel}: 空文件")
+        if len(raw) > APP_MAX_FILE_BYTES:
+            raise HTTPException(status_code=413,
+                                detail=f"{rel}: {len(raw)} B 超过单文件上限 {APP_MAX_FILE_BYTES} B")
+        if rel in out:
+            raise HTTPException(status_code=400, detail=f"{rel}: 重复文件")
+        out[rel] = raw
+    if len(out) > APP_MAX_FILES:
+        raise HTTPException(status_code=413, detail=f"文件数 {len(out)} 超过上限 {APP_MAX_FILES}")
+    return out
+
+
+def _app_manifest(payload: dict, app_id: str, files: dict) -> dict:
+    """生成/补齐 launcher.json（官方 schema_version=1 + 我们的扩展字段）。"""
+    raw = files.get("launcher.json")
+    if raw is not None:
+        try:
+            man = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise HTTPException(status_code=400, detail="launcher.json 不是合法 JSON")
+        if not isinstance(man, dict):
+            raise HTTPException(status_code=400, detail="launcher.json 必须是对象")
+        if man.get("schema_version") != 1:
+            raise HTTPException(status_code=400, detail="launcher.json.schema_version 必须为 1")
+        if man.get("id") != app_id:
+            raise HTTPException(status_code=400, detail="launcher.json.id 必须等于包 id")
+    else:
+        man = {"schema_version": 1, "id": app_id}
+
+    entry = str(man.get("entry") or "").strip()
+    if not entry:
+        entry = "scripts/main.lua"
+    if entry not in files or not entry.endswith(".lua"):
+        raise HTTPException(status_code=400,
+                            detail=f"entry 必须在 files 内且以 .lua 结尾: {entry}")
+    man["entry"] = entry
+
+    dname = str(man.get("display_name") or "").strip() or str(payload.get("name") or "").strip()
+    man["display_name"] = dname or app_id
+    man["version"] = str(man.get("version") or payload.get("version") or "v1").strip() or "v1"
+
+    if not isinstance(man.get("args"), dict):
+        man["args"] = {}
+    order = man.get("order")
+    if not isinstance(order, int):
+        try:
+            man["order"] = int(payload.get("order") or 10)
+        except Exception:
+            man["order"] = 10
+    man["visible"] = bool(man.get("visible", True))
+
+    icon = man.get("icon")
+    if icon and icon not in files:
+        log.warning("%s: icon %s 不在包内，按官方规则回退默认图标", app_id, icon)
+        man.pop("icon", None)
+    if not man.get("icon") and "assets/icon.jpg" in files:
+        man["icon"] = "assets/icon.jpg"
+
+    man["builtin"] = bool(man.get("builtin", False))
+    man["runtime"] = str(man.get("runtime") or "claw-screen")
+
+    # requires：模型声明的 + 脚本里实际 require 的，合并后写准（生态互通的判据）
+    reqs = man.get("requires")
+    if not isinstance(reqs, list) or not reqs:
+        reqs = list(APP_REQUIRES)
+    reqs = [str(r) for r in reqs if isinstance(r, str)]
+    for name in _scan_requires(files):
+        if name not in reqs:
+            reqs.append(name)
+    man["requires"] = reqs
+    unsupported = [r for r in reqs if r not in APP_SUPPORTED_MODULES]
+    if unsupported:
+        log.warning("%s: requires %s 本机没有，设备侧会以 unsupported_module 拒绝安装",
+                    app_id, unsupported)
+
+    if not isinstance(man.get("catalog"), dict):
+        desc = str(payload.get("description") or "").strip() or f"{man['display_name']}：Lua 小应用"
+        tags = payload.get("tags")
+        man["catalog"] = {
+            "description": desc[:200],
+            "description_i18n": {"zh-cn": desc[:200]},
+            "author": str(payload.get("author") or "pet_companion"),
+            "category": payload.get("category") or ["utility"],
+            "tags": tags if isinstance(tags, list) else [],
+            "peripherals": ["display", "speaker", "button"],
+        }
+    return man
+
+
+def _app_publish(payload: dict, base: str) -> dict:
+    """校验 + 落盘成官方目录包，返回设备需要的 package_url / total_size / entry。"""
+    app_id = str(payload.get("id") or "").strip()
+    version = str(payload.get("version") or "").strip() or "v1"
+    if not APP_ID_RE.match(app_id):
+        raise HTTPException(status_code=400,
+                            detail="id 只允许小写字母/数字/下划线/连字符，1-64 位")
+    if not MINIAPP_VER_RE.match(version):
+        raise HTTPException(status_code=400, detail="version 不合法（1-16 位字母数字._-）")
+
+    files = _app_collect_files(payload)
+    man = _app_manifest(payload, app_id, files)
+    man_raw = json.dumps(man, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(man_raw) > APP_MANIFEST_MAX:
+        raise HTTPException(status_code=413,
+                            detail=f"launcher.json {len(man_raw)} B 超过 {APP_MANIFEST_MAX} B")
+    files["launcher.json"] = man_raw
+
+    total = sum(len(v) for v in files.values())
+    if total > APP_MAX_PKG_BYTES:
+        raise HTTPException(status_code=413,
+                            detail=f"整包 {total} B 超过上限 {APP_MAX_PKG_BYTES} B")
+
+    entry = man["entry"]
+    order = ["launcher.json"] + sorted(p for p in files if p != "launcher.json")
+    meta = {
+        "kind": "app",
+        "name": app_id,
+        "version": version,
+        "schema_version": 1,
+        "total_size": total,
+        "entry": entry,
+        "requires": man.get("requires") or [],
+        "runtime": man.get("runtime") or "claw-screen",
+        "files": order,
+        "file_meta": {p: {"size": len(files[p]), "md5": hashlib.md5(files[p]).hexdigest()}
+                      for p in files},
+    }
+
+    tmp = APPS_TMP / uuid.uuid4().hex
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        # 官方发布顺序：先写支撑文件，最后写 launcher.json
+        for rel in order:
+            if rel in ("launcher.json", "_metadata.json"):
+                continue
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(files[rel])
+        (tmp / "launcher.json").write_bytes(man_raw)
+        (tmp / "_metadata.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        target = APPS_DIR / app_id
+        if target.exists():
+            hist = APPS_HISTORY / app_id
+            hist.mkdir(parents=True, exist_ok=True)
+            old_ver = "unknown"
+            try:
+                old_meta = json.loads((target / "_metadata.json").read_text(encoding="utf-8"))
+                old_ver = str(old_meta.get("version") or "unknown")
+            except Exception:
+                pass
+            dst_hist = hist / old_ver
+            if dst_hist.exists():
+                shutil.rmtree(dst_hist)
+            shutil.copytree(target, dst_hist)
+            shutil.rmtree(target)
+        shutil.move(str(tmp), str(target))
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+    log.info("app publish %s %s (%d B %d files)", app_id, version, total, len(files))
+    return {
+        "ok": True,
+        "id": app_id,
+        "version": version,
+        "total_size": total,
+        "files": len(files),
+        "entry": entry,
+        "display_name": man["display_name"],
+        "package_url": f"{base}/static/apps/{app_id}",
+        "manifest_url": f"{base}/static/apps/{app_id}/_metadata.json",
+    }
+
+
+@app.post("/apps/publish")
+async def apps_publish(payload: dict, request: Request):
+    """只落盘不安装：{"id","version","name","files":[{path,text|base64}],"description"}"""
+    return _app_publish(payload, _miniapp_base(request))
+
+
+@app.post("/apps/deploy")
+async def apps_deploy(payload: dict, request: Request):
+    """落盘 + 下发 apps_install（设备按官方包格式逐文件安装）。"""
+    sid = str(payload.get("session_id") or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session_id 必填")
+    pub = _app_publish(payload, _miniapp_base(request))
+    conn = SESSIONS.get(sid)
+    if not conn:
+        return {"ok": False, "reason": "device_offline", "published": pub}
+    res = await run_action(
+        sid, conn["ws"], "apps_install",
+        {"id": pub["id"], "version": pub["version"], "name": pub["display_name"][:32],
+         "base_url": pub["package_url"], "size": pub["total_size"]},
+        timeout=float(payload.get("timeout", 75)))
+    return {"ok": bool(res.get("ok")), "published": pub,
+            "data": res.get("data", ""), "timeout": bool(res.get("timeout"))}
+
+
+@app.post("/apps/remove")
+async def apps_remove(payload: dict):
+    """删掉一个已发布包（历史保留在 static/apps/.history/<id>/）。"""
+    app_id = str(payload.get("id") or "").strip()
+    if not APP_ID_RE.match(app_id):
+        raise HTTPException(status_code=400, detail="bad id")
+    target = APPS_DIR / app_id
+    if not target.exists():
+        return {"ok": False, "reason": "not_found"}
+    shutil.rmtree(target)
+    return {"ok": True, "id": app_id}
+
+
+@app.get("/apps/list")
+async def apps_list():
+    """已发布包清单（运维/自检用）。"""
+    items = []
+    for d in sorted(APPS_DIR.iterdir()):
+        if d.name.startswith(".") or not d.is_dir():
+            continue
+        try:
+            meta = json.loads((d / "_metadata.json").read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        items.append({
+            "id": d.name,
+            "version": meta.get("version", ""),
+            "total_size": meta.get("total_size", 0),
+            "files": meta.get("files", []),
+            "entry": meta.get("entry", ""),
+            "requires": meta.get("requires", []),
+            "runtime": meta.get("runtime", ""),
+            "url": f"/static/apps/{d.name}",
+        })
+    return {"ok": True, "n": len(items), "apps": items}
+
+
 @app.get("/health")
 async def health():
     return {
@@ -1729,6 +2046,9 @@ async def health():
         "stt": bool(PROVIDERS["stt"]),
         "pending_actions": len(PENDING_ACTIONS),
         "version": "0.8.1",
+        # ★ 2026-12-01：官方 App 包（/apps/*）已上线。部署后 curl /health 看到
+        #   apps_v2=true 才能确认跑的是新版（旧版没有该键）。
+        "apps_v2": True,
         # ★ §40：文字随 audio 帧下发（设备起播才显示）。部署后 curl /health
         #   看到这个字段为 true，才能确认跑的是新版脚本（旧版没有该键）。
         "tts_text_align": True,

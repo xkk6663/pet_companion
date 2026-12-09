@@ -60,8 +60,10 @@
 #include "middleware/net/wifi_manager.h"            /* ★ S9 §3.5：/api/system/status */
 #include "middleware/periph/safe_reboot.h"          /* ★ S9 §3.5：/api/system/reboot */
 /* ★ S12 M2-2: /api/miniapp 系列自检端点 */
+#include "cJSON.h"
 #include "middleware/miniapp/miniapp_runtime.h"
 #include "middleware/miniapp/miniapp_store.h"
+#include "middleware/miniapp/miniapp_catalog.h"
 #include "middleware/ai/xiaozhi_service.h"          /* ★ S9 §3.5：/api/media/play、状态 */
 #include "middleware/ai/ws_client.h"                /* ★ S9 §3.5：状态里的链路信息 */
 #include "ui/tab_video.h"                           /* ★ 远程监控：让出设备端相机（内部持 disp_lock） */
@@ -2036,11 +2038,18 @@ static esp_err_t handler_api_miniapp_list(httpd_req_t *req)
     used += (size_t)snprintf(buf + used, 4096 - used,
                              "{\"ok\":1,\"n\":%d,\"current\":\"%.64s\",\"keys\":%d,\"touch\":%d,\"snd\":[%d,%d],\"apps\":[",
                              n, (cur != NULL) ? cur : "", st_keys, st_touch, snd_ok, snd_fail);
-    for (int i = 0; i < n && used < 3800; i++) {
+    for (int i = 0; i < n && used < 3600; i++) {
         used += (size_t)snprintf(buf + used, 4096 - used,
-                                 "%s{\"id\":\"%.64s\",\"name\":\"%.32s\",\"v\":\"%.32s\",\"size\":%d%s}",
+                                 "%s{\"id\":\"%.64s\",\"name\":\"%.64s\",\"v\":\"%.32s\",\"size\":%d,"
+                                 "\"entry\":\"%.96s\",\"order\":%d,\"visible\":%s,\"builtin\":%s,"
+                                 "\"on_sd\":%s,\"requires\":\"%.96s\"%s}",
                                  i ? "," : "", apps[i].id, apps[i].name, apps[i].version,
-                                 apps[i].size, apps[i].legacy ? ",\"legacy\":1" : "");
+                                 apps[i].size, apps[i].entry, apps[i].order,
+                                 apps[i].visible ? "true" : "false",
+                                 apps[i].builtin ? "true" : "false",
+                                 apps[i].on_sd ? "true" : "false",
+                                 apps[i].requires,
+                                 apps[i].legacy ? ",\"legacy\":1" : "");
     }
     snprintf(buf + used, 4096 - used, "]}");
     esp_err_t r = send_json(req, buf);
@@ -2216,29 +2225,32 @@ static esp_err_t handler_api_miniapp_sound(httpd_req_t *req)
 }
 
 
-/* ★ 自检 / 联调：直接把 Lua 源码 POST 进仓库并启动（不需要云端 URL）
- *   POST /api/miniapp/install?id=foo&name=名字&version=v1   body = 纯 Lua 源码
- *   用途：验证"生成规范 → 真机运行"，云端链路仍走 MCP miniapp_install。 */
+/* ★ 自检 / 联调：两种体
+ *   ① v2 包安装（对齐 ESP-Claw）：body = JSON
+ *      {"id":"foo","version":"v1","name":"名字","base_url":"http://host/static/apps/foo","size":8123}
+ *      → 设备拉 <base_url>/_metadata.json，逐文件下载 + 校验 + 原子切换（同步等回执，最长 25 s）
+ *   ② legacy 单文件：POST /api/apps/install?id=foo&name=..&version=..   body = 纯 Lua 源码
+ *   用途：验证"生成规范 → 真机运行"；云端链路走 MCP apps_install / miniapp_install。 */
 static esp_err_t handler_api_miniapp_install(httpd_req_t *req)
 {
     log_req(req, "miniapp/install");
-    char q[160] = { 0 };
+    char q[200] = { 0 };
     char id[68] = { 0 };
     char ver[36] = { 0 };
-    char name[36] = { 0 };
-    char v[40] = { 0 };
+    char name[68] = { 0 };
+    char v[68] = { 0 };
 
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         httpd_query_key_value(q, "id", id, sizeof(id));
         httpd_query_key_value(q, "version", ver, sizeof(ver));
         httpd_query_key_value(q, "name", v, sizeof(v));
-        /* 中文名字在 query 里是 URL 编码，这里只接受 ASCII 兜底；中文请用 body 头? 不支持 */
+        /* 中文名字在 query 里是 URL 编码，这里只接受 ASCII 兜底；中文请用 JSON body */
         snprintf(name, sizeof(name), "%s", v);
     }
     int clen = (int)req->content_len;
-    if (id[0] == '\0' || clen <= 0 || clen > MI_APP_MAX_BYTES) {
+    if (clen <= 0 || clen > MI_APP_MAX_BYTES) {
         httpd_resp_set_status(req, "400 Bad Request");
-        return send_json(req, "{\"ok\":0,\"error\":\"need id and 1..65536 bytes body\"}");
+        return send_json(req, "{\"ok\":0,\"error\":\"body 1..65536 bytes\"}");
     }
 
     uint8_t *src = heap_caps_malloc((size_t)clen + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2257,10 +2269,67 @@ static esp_err_t handler_api_miniapp_install(httpd_req_t *req)
         }
         got += n;
     }
-    bool ok = false;
-    if (got == clen) {
-        ok = mi_store_save(id, ver[0] ? ver : "v1", name[0] ? name : id, "", src, clen);
+    src[clen] = '\0';
+    if (got != clen) {
+        heap_caps_free(src);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"short_body\"}");
     }
+
+    /* ① v2 包安装（JSON） */
+    if (src[0] == '{') {
+        cJSON *r = cJSON_Parse((const char *)src);
+        heap_caps_free(src);
+        if (!cJSON_IsObject(r)) {
+            cJSON_Delete(r);
+            httpd_resp_set_status(req, "400 Bad Request");
+            return send_json(req, "{\"ok\":0,\"error\":\"bad_json\"}");
+        }
+        cJSON *j_id = cJSON_GetObjectItemCaseSensitive(r, "id");
+        cJSON *j_base = cJSON_GetObjectItemCaseSensitive(r, "base_url");
+        cJSON *j_ver = cJSON_GetObjectItemCaseSensitive(r, "version");
+        cJSON *j_name = cJSON_GetObjectItemCaseSensitive(r, "name");
+        cJSON *j_size = cJSON_GetObjectItemCaseSensitive(r, "size");
+
+        const char *pid = (cJSON_IsString(j_id) && j_id->valuestring && j_id->valuestring[0])
+                          ? j_id->valuestring : (id[0] ? id : NULL);
+        if (pid == NULL || !cJSON_IsString(j_base) || j_base->valuestring == NULL ||
+            j_base->valuestring[0] == '\0') {
+            cJSON_Delete(r);
+            httpd_resp_set_status(req, "400 Bad Request");
+            return send_json(req, "{\"ok\":0,\"error\":\"id_and_base_url_required\"}");
+        }
+        char pver[36] = { 0 };
+        char pname[68] = { 0 };
+        snprintf(pver, sizeof(pver), "%s",
+                 (cJSON_IsString(j_ver) && j_ver->valuestring) ? j_ver->valuestring
+                 : (ver[0] ? ver : "1"));
+        snprintf(pname, sizeof(pname), "%s",
+                 (cJSON_IsString(j_name) && j_name->valuestring) ? j_name->valuestring
+                 : (name[0] ? name : pid));
+        int psize = (cJSON_IsNumber(j_size)) ? j_size->valueint : 0;
+        char base[256];
+        snprintf(base, sizeof(base), "%s", j_base->valuestring);
+        cJSON_Delete(r);
+
+        char verdict[280] = { 0 };
+        esp_err_t re = miniapp_runtime_install_pkg(pid, pver, pname, base, psize,
+                                                   verdict, sizeof(verdict), 25000);
+        if (verdict[0] == '\0') {
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            return send_json(req, "{\"ok\":0,\"error\":\"runtime\"}");
+        }
+        (void)re;
+        return send_json(req, verdict);
+    }
+
+    /* ② legacy：纯 Lua 源码 */
+    if (id[0] == '\0') {
+        heap_caps_free(src);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"id_required\"}");
+    }
+    bool ok = mi_store_save(id, ver[0] ? ver : "v1", name[0] ? name : id, "", src, clen);
     heap_caps_free(src);
     if (!ok) {
         httpd_resp_set_status(req, "400 Bad Request");
@@ -2271,6 +2340,148 @@ static esp_err_t handler_api_miniapp_install(httpd_req_t *req)
     }
     return send_json(req, "{\"ok\":1,\"launched\":1}");
 }
+
+/* SD 卡整包（与 /littlefs/apps 同构）：
+ *   GET  /api/apps/sd          列出 /sdcard/apps/<id>/ 与 /sdcard/miniapps/<name>.lua
+ *   POST /api/apps/import?name= 导入一个整包目录或 legacy 单文件（name 带 .lua 时按 legacy 处理） */
+static esp_err_t handler_api_apps_sd(httpd_req_t *req)
+{
+    log_req(req, "apps/sd");
+    static char names[16][64];
+    int n = mi_store_list_sd(names, 16);
+    if (n < 0) {
+        n = 0;
+    }
+    char buf[1200];
+    size_t used = (size_t)snprintf(buf, sizeof(buf), "{\"ok\":1,\"n\":%d,\"items\":[", n);
+    for (int i = 0; i < n && used < 1100; i++) {
+        used += (size_t)snprintf(buf + used, sizeof(buf) - used,
+                                 "%s\"%.63s\"", i ? "," : "", names[i]);
+    }
+    snprintf(buf + used, sizeof(buf) - used, "]}");
+    return send_json(req, buf);
+}
+
+static esp_err_t handler_api_apps_import(httpd_req_t *req)
+{
+    log_req(req, "apps/import");
+    char q[128] = { 0 };
+    char name[68] = { 0 };
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "name", name, sizeof(name)) != ESP_OK ||
+        name[0] == '\0') {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"name_required\"}");
+    }
+    char err[40] = { 0 };
+    if (!mi_store_import_from_sd(name, err, sizeof(err))) {
+        char body[128];
+        snprintf(body, sizeof(body), "{\"ok\":0,\"error\":\"%.36s\"}", err);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, body);
+    }
+    char body[128];
+    snprintf(body, sizeof(body), "{\"ok\":1,\"imported\":\"%.63s\"}", name);
+    return send_json(req, body);
+}
+
+/* ---- S17：Skills Lab 生态目录 / 安装 / 状态 ---- */
+
+static esp_err_t handler_api_apps_catalog(httpd_req_t *req)
+{
+    log_req(req, "apps/catalog");
+    int n = mi_catalog_count();
+    char *buf = heap_caps_malloc(8192, MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return send_json(req, "{\"error\":\"no_mem\"}");
+    }
+    size_t used = (size_t)snprintf(buf, 8192, "{\"ok\":1,\"n\":%d,\"gen\":%u,\"root\":\"%s\",\"items\":[",
+                                   n, (unsigned)mi_catalog_gen(), mi_catalog_root());
+    for (int i = 0; i < n && used < 7600; i++) {
+        const mi_cat_item_t *it = mi_catalog_at(i);
+        if (it == NULL) {
+            continue;
+        }
+        used += (size_t)snprintf(buf + used, 8192 - used,
+                                 "%s{\"id\":\"%s\",\"title\":\"%s\",\"size\":%d,\"featured\":%s,"
+                                 "\"imu\":%s,\"installed\":%s}",
+                                 i ? "," : "", it->id, it->title, it->size,
+                                 it->featured ? "true" : "false",
+                                 it->needs_imu ? "true" : "false",
+                                 mi_catalog_is_installed(it->id) ? "true" : "false");
+    }
+    snprintf(buf + used, 8192 - used, "]}");
+    esp_err_t r = send_json(req, buf);
+    heap_caps_free(buf);
+    return r;
+}
+
+static esp_err_t handler_api_apps_catalog_refresh(httpd_req_t *req)
+{
+    log_req(req, "apps/catalog/refresh");
+    bool ok = mi_catalog_refresh_async();
+    return send_json(req, ok ? "{\"ok\":1,\"refreshing\":1}" : "{\"ok\":0,\"error\":\"busy\"}");
+}
+
+static esp_err_t handler_api_apps_store_install(httpd_req_t *req)
+{
+    log_req(req, "apps/store/install");
+    char q[128] = { 0 };
+    char id[68] = { 0 };
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "id", id, sizeof(id)) != ESP_OK || id[0] == '\0') {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"id_required\"}");
+    }
+    bool ok = mi_catalog_install_async(id);
+    char body[128];
+    if (ok) {
+        snprintf(body, sizeof(body), "{\"ok\":1,\"installing\":\"%.63s\"}", id);
+    } else {
+        snprintf(body, sizeof(body), "{\"ok\":0,\"error\":\"busy\"}");
+    }
+    return send_json(req, body);
+}
+
+static esp_err_t handler_api_apps_store_status(httpd_req_t *req)
+{
+    int done = 0, total = 0;
+    const char *f = NULL;
+    mi_catalog_progress(&done, &total, &f);
+    char body[220];
+    snprintf(body, sizeof(body),
+             "{\"ok\":1,\"state\":%d,\"msg\":\"%.90s\",\"done\":%d,\"total\":%d,\"file\":\"%.90s\"}",
+             (int)mi_catalog_state(), mi_catalog_message(), done, total, f != NULL ? f : "");
+    return send_json(req, body);
+}
+
+/* 拉起一个已装包之前先校验目录结构（publish 原先误绑 launch，这里补上） */
+static esp_err_t handler_api_apps_publish(httpd_req_t *req)
+{
+    log_req(req, "apps/publish");
+    char q[128] = { 0 };
+    char id[68] = { 0 };
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "id", id, sizeof(id)) != ESP_OK || id[0] == '\0') {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"id_required\"}");
+    }
+    char err[48] = { 0 };
+    char dir[160] = { 0 };
+    mi_root_t root = MI_STORE_ROOT_DATA;
+    if (!mi_store_root_of(id, &root) || !mi_store_dir(id, dir, sizeof(dir)) ||
+        !mi_store_validate_dir(id, dir, root, err, sizeof(err))) {
+        char body[128];
+        snprintf(body, sizeof(body), "{\"ok\":0,\"error\":\"%.44s\"}", err[0] ? err : "not_found");
+        return send_json(req, body);
+    }
+    if (miniapp_runtime_launch_async(id) != ESP_OK) {
+        return send_json(req, "{\"ok\":1,\"launched\":0}");
+    }
+    return send_json(req, "{\"ok\":1,\"launched\":1}");
+}
+
 
 static const httpd_uri_t s_uris[] = {
     { .uri = "/",                    .method = HTTP_GET,    .handler = handler_index,             .user_ctx = NULL },
@@ -2308,6 +2519,20 @@ static const httpd_uri_t s_uris[] = {
     { .uri = "/api/miniapp/key",     .method = HTTP_GET,    .handler = handler_api_miniapp_key,    .user_ctx = NULL },
     { .uri = "/api/miniapp/touch",   .method = HTTP_GET,    .handler = handler_api_miniapp_touch,  .user_ctx = NULL },
     { .uri = "/api/miniapp/sound",   .method = HTTP_GET,    .handler = handler_api_miniapp_sound,  .user_ctx = NULL },
+    /* ---- 2026-12-01：官方 App 包格式端点（/api/apps/…；miniapp/… 保留为兼容别名）----
+     *   list/launch/remove/install 与上面同 handler；publish = 校验已装包 + 重载 + 启动。 */
+    { .uri = "/api/apps/list",       .method = HTTP_GET,    .handler = handler_api_miniapp_list,    .user_ctx = NULL },
+    { .uri = "/api/apps/launch",     .method = HTTP_POST,   .handler = handler_api_miniapp_launch,  .user_ctx = NULL },
+    { .uri = "/api/apps/remove",     .method = HTTP_POST,   .handler = handler_api_miniapp_remove,  .user_ctx = NULL },
+    { .uri = "/api/apps/install",    .method = HTTP_POST,   .handler = handler_api_miniapp_install, .user_ctx = NULL },
+    { .uri = "/api/apps/publish",    .method = HTTP_POST,   .handler = handler_api_apps_publish,    .user_ctx = NULL },
+    { .uri = "/api/apps/sd",         .method = HTTP_GET,    .handler = handler_api_apps_sd,         .user_ctx = NULL },
+    { .uri = "/api/apps/import",     .method = HTTP_POST,   .handler = handler_api_apps_import,     .user_ctx = NULL },
+    /* ---- S17：生态商店（目录 / 刷新 / 安装 / 进度）---- */
+    { .uri = "/api/apps/catalog",         .method = HTTP_GET,  .handler = handler_api_apps_catalog,         .user_ctx = NULL },
+    { .uri = "/api/apps/catalog/refresh", .method = HTTP_POST, .handler = handler_api_apps_catalog_refresh, .user_ctx = NULL },
+    { .uri = "/api/apps/store/install",   .method = HTTP_POST, .handler = handler_api_apps_store_install,   .user_ctx = NULL },
+    { .uri = "/api/apps/store/status",    .method = HTTP_GET,  .handler = handler_api_apps_store_status,    .user_ctx = NULL },
     { .uri = "/api/ui/tab",          .method = HTTP_GET,    .handler = handler_api_ui_tab,        .user_ctx = NULL },
     { .uri = "/api/ui/pet",          .method = HTTP_GET,    .handler = handler_api_ui_pet,        .user_ctx = NULL },
 };

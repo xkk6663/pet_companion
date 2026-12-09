@@ -62,6 +62,7 @@
 #include "middleware/audio/media_player_service.h"  /* 反向抢占：起会话前停歌 */
 #include "middleware/periph/safe_reboot.h"
 #include "audio_service.h"
+#include "platform/task_ext.h"
 #include "middleware/audio/mic_frontend.h"
 #include "middleware/audio/mic_gate.h"   /* S10 P1：会话要麦前，先让监听态收口 */
 
@@ -186,6 +187,8 @@ typedef struct {
 /* ---- 状态 ---- */
 static QueueHandle_t s_cmd_q;
 static TaskHandle_t  s_task;
+/* ★ 2026-12-10：pet_svc 的栈放 .bss（4 KB），永久单例、零 heap 分配。 */
+TASK_INT_STATIC(s_svc, 4096);
 static xiaozhi_evt_cb_t s_evt_cb;
 static volatile xiaozhi_state_t s_state = XZ_STATE_IDLE;
 
@@ -1028,11 +1031,13 @@ static esp_err_t session_setup(void)
     s_uplink_buf = heap_caps_calloc(1, XZ_REC_READ_SIZE, MALLOC_CAP_SPIRAM);
     ESP_GOTO_ON_FALSE(s_uplink_buf, ESP_ERR_NO_MEM, fail, TAG, "uplink buf");
     /* §35：上行任务也钉 core0，避免它在两核间漂到播放核去。
-     * ★ 栈留在内部 RAM（xTaskCreatePinnedToCore 默认内部），符合 F35 铁律；
-     *   本任务会走 flash/NVS 之外的纯缓冲路径，但保守起见不启用外置栈。 */
-    if (xTaskCreatePinnedToCore(xz_uplink_task, "pet_uplink", 3584, NULL, 5,
-                                &s_uplink_task, XZ_REC_TASK_CORE) != pdPASS) {
-        s_uplink_task = NULL;
+     * ★ 2026-12-10：栈已搬到 PSRAM。依据不是"看起来没碰 flash"，而是逐个函数核过：
+     *   本任务只做 audio_recorder_read_data → voice_service_ptt_feed（WS 发送）+ 事件上报，
+     *   全链路无 fopen/fwrite/nvs_set/partition 调用（本文件 grep 零命中）。
+     *   ⇒ 它不会自己进 flash 擦写窗口，站 PSRAM 上是安全的。 */
+    s_uplink_task = task_ext_create(xz_uplink_task, "pet_uplink", 3584, NULL, 5,
+                                    XZ_REC_TASK_CORE);
+    if (s_uplink_task == NULL) {
         ESP_GOTO_ON_ERROR(ESP_ERR_NO_MEM, fail, TAG, "uplink task");
     }
     /* 验收台账：一行看清两核的优先级排序（拉流 10 是组件固定，不在此配置）。 */
@@ -1252,8 +1257,11 @@ void xiaozhi_service_init(void)
      * WS 收包任务（prio 8）与 xz_task（prio 5）之间丢命令。 */
     s_cmd_q = xQueueCreate(12, sizeof(xz_cmd_t));
     MEM_FAIL_FAST(s_cmd_q, TAG, "xQueueCreate(12, xz_cmd_t)", 12 * sizeof(xz_cmd_t));
-    BaseType_t ok = xTaskCreate(xz_task, "pet_svc", 4096, NULL, 5, &s_task);
-    MEM_FAIL_FAST(ok == pdPASS, TAG, "xTaskCreate(pet_svc, 4096)", 4096);
+    /* ★ 2026-12-10：pet_svc 永久单例、且要跑 NVS/落盘等可能碰 flash 的分支 ⇒ 栈留内部，
+     *   但改成 .bss 静态栈：运行时不再向碎片化的堆要 4 KB 连续块。 */
+    s_task = task_int_create_static(xz_task, "pet_svc", 4096, NULL, 5, tskNO_AFFINITY,
+                                    &s_svc_tcb, s_svc_stack);
+    MEM_FAIL_FAST(s_task != NULL, TAG, "static create(pet_svc, 4096)", 4096);
 
     /* ★★ 顺序铁律：**先把"收到帧该谁处理"接好，再起连接**。
      *   反过来的话，开机常连那几百毫秒里来的下行帧会撞上 rx_cb == NULL

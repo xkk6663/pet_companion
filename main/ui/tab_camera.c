@@ -2055,29 +2055,22 @@ static void recog_ensure_init(void)
     ESP_LOGI(TAG, "S8-2 services initialised");
 }
 
-/* ★ 2026-11-20：上电直进 CAM 页 ⇒ 建页后自动拉起 RGB565 预览（等价于按一次 START）。
- *   延时 100 ms 跑：等 tabview 首帧上屏，也避开 page create 的同一帧。
- *   相机已被别人占着（比如残留的 MEDIA 流）就只同步按钮文案，不抢流。 */
+/* ★ 2026-12-09 用户要求：开机**不拉相机流**，按需打开。
+ *   原来这里是"建页 100 ms 后自动 camera_service_start()"，代价是开机就吃掉
+ *   相机 mmap / streammem / ISP 的内部与 PSRAM 连续块，把 miniapp 的 5~8 KB
+ *   任务栈和 MIC_GATE 挤掉。现在只同步"别人是否已经占着相机"的按钮文案，
+ *   不主动开流；用户进 CAM 页点 START 才真正打开（走 btn_cb）。 */
 static void autostart_cb(lv_timer_t *t)
 {
     (void)t;
     s_boot_tm = NULL;   /* repeat_count=1：本回调返回后 timer 自删，句柄立刻作废 */
-    if (camera_service_is_running()) {
-        if (camera_service_owner() == CAM_OWNER_PREVIEW) {
-            lv_label_set_text_static(s_btn_label, "STOP");
-            lv_label_set_text_static(s_status, "Preview running");
-        }
-        return;
-    }
-    esp_err_t err = camera_service_start(on_frame, NULL);
-    if (err == ESP_OK) {
+    if (camera_service_is_running() && camera_service_owner() == CAM_OWNER_PREVIEW) {
         lv_label_set_text_static(s_btn_label, "STOP");
         lv_label_set_text_static(s_status, "Preview running");
-        ESP_LOGI(TAG, "CAM preview autostart on boot");
-    } else {
-        lv_label_set_text_static(s_status, "Camera open failed");
-        ESP_LOGE(TAG, "CAM autostart failed: %s", esp_err_to_name(err));
+        return;
     }
+    lv_label_set_text_static(s_btn_label, "START");
+    lv_label_set_text_static(s_status, "Tap START to open camera");
 }
 
 void tab_camera_build(lv_obj_t *screen, lv_group_t *group)
@@ -2487,7 +2480,8 @@ void tab_camera_build(lv_obj_t *screen, lv_group_t *group)
     if (group) lv_group_add_obj(group, s_btn_punch);
     s_timer = lv_timer_create(refresh, 50, NULL);
 
-    /* ★ 开机自动开相机：建页完成后 100 ms 一拍，跑 autostart_cb() 即自删。 */
+    /* ★ 2026-12-09：不再自动开预览。只留一个 100 ms 的一次性 timer 同步按钮文案
+     *   （若相机已被别的页占用，显示 STOP），开流交给用户点 START。 */
     s_boot_tm = lv_timer_create(autostart_cb, 100, NULL);
     if (s_boot_tm) {
         lv_timer_set_repeat_count(s_boot_tm, 1);

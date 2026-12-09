@@ -155,7 +155,7 @@ Lua 库只开 `base/table/string/math/utf8`，`io/os/package/debug/coroutine/req
 
 ### 8.1 内置示例
 `app_main` 早期调用 `miniapp_builtin_sync_async()`：一次性任务（6KB 内部栈）把
-`snake/g2048/breakout/probe` 写进 `/littlefs/miniapp/<id>/`。
+`snake/g2048/breakout/probe` 写进 `/littlefs/apps_rom/<id>/{launcher.json,scripts/main.lua}`（内置只读根）。
 尺寸一致就跳过；不一致（例如早期多写了 `\0`）自动重装。源码去 BOM、去尾部 `\0/\r/\n`。
 
 ### 8.2 本地自检端点（这是验云端的捷径）

@@ -2,6 +2,7 @@ idf_component_register(SRCS
                         "app/main.c"
                         ## ---- L1 平台层（换板/换屏唯一入口；只此一处认识板级包）----
                         "platform/port_display.c"
+                        "platform/port_shell.c"
                         "platform/port_storage.c"
                         "platform/port_time.c"
                         "platform/port_bus.c"
@@ -36,6 +37,12 @@ idf_component_register(SRCS
                         "middleware/miniapp/miniapp_screen.c"
                         ## ---- S12 M2-1：仓库（littlefs 目录化 + SD 导入源）----
                         "middleware/miniapp/miniapp_store.c"
+                        ## ---- S17：生态包（claw 运行时）—— DFN 字体 / display facade / 模块层 / 商店 / 图标 ----
+                        "middleware/miniapp/mi_dfn.c"
+                        "middleware/miniapp/mi_display.c"
+                        "middleware/miniapp/mi_modules.c"
+                        "middleware/miniapp/miniapp_catalog.c"
+                        "middleware/miniapp/miniapp_icon.c"
                         ## ---- S12 M2-2：内置示例应用（源码嵌入 flash）----
                         "middleware/miniapp/miniapp_builtin.c"
                         "middleware/ai/ai_action_endpoints.c"
@@ -87,6 +94,8 @@ idf_component_register(SRCS
                         "ui/page_main.c"
                         ## ---- S12 A：小应用宿主页（场景渲染 + 长按退出）----
                         "ui/page_miniapp.c"
+                        ## ---- S17：独立商店页（生态目录 / 安装 / 打开）----
+                        "ui/page_store.c"
                         ## ---- S12 M2-1：小应用仓库（littlefs 目录化 / SD 导入）----
                         "ui/tab_record.c"
                         "ui/pet_overlay.c"
@@ -117,6 +126,7 @@ idf_component_register(SRCS
                         "ui/fonts/lv_font_pet_title_40.c"
                         "ui/fonts/lv_font_pet_ui_20.c"
                       INCLUDE_DIRS "."
+                                    "ui"
                                     "ui/ui_manager"
                                     "middleware"
                                     "middleware/audio"
@@ -129,12 +139,21 @@ idf_component_register(SRCS
                                     "middleware/miniapp"
                       ## ---- §74：管理端单页 HTML 内嵌（符号 _binary_index_html_*）----
                       EMBED_FILES "web/index.html"
+                                     ## ★ 内置 4 个 app 的 64×64 封面（符号 _binary_icon_<id>_jpg_*）
+                                     ##   列表页 mi_icon_get() 找不到 SD/本地 icon.jpg 时直接用它，
+                                     ##   避免首次进 APPS 页为内置 app 去联网拉图标（会把 LVGL 卡住 15 s）。
+                                     "miniapps/icons/icon_snake.jpg"
+                                     "miniapps/icons/icon_g2048.jpg"
+                                     "miniapps/icons/icon_breakout.jpg"
+                                     "miniapps/icons/icon_probe.jpg"
                       ## ---- S12 M2-2：内置 Lua 示例（符号 _binary_<name>_lua_start）----
                       EMBED_TXTFILES "miniapps/snake.lua"
                                      "miniapps/g2048.lua"
                                      "miniapps/breakout.lua"
                                      "miniapps/probe.lua"
                       PRIV_REQUIRES esp_littlefs esp_wifi esp_event esp_netif nvs_flash esp_timer lwip
+                                    ## ★ 串口命令行（port_shell.c）需要 UART 驱动头
+                                    esp_driver_uart
                                     ## ★ S9 桌宠：单一 WebSocket 长连接（ws_client.c）——
                                     ##   组件已在依赖树里（esp_websocket_client v1.8.0），这里只声明依赖
                                     esp_websocket_client
@@ -164,6 +183,10 @@ idf_component_register(SRCS
                                     ##      bt 提供 esp_bt.h / esp_bt_main.h（bluedroid 协议栈本体）
                                     ##      esp_coex 提供 esp_coexist.h（开 BT 时射频偏向蓝牙）
                                     esp_bt_audio bt esp_coex)
+
+# 路径拼接的 snprintf（"root/id" 落 256 字节缓冲）会被 GCC 保守推断为可能截断；
+# root 都是固定短常量，这里只降级该告警，全局 -Werror 策略不变。
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation)
 
 # =============================================================================
 #  ★★ OV3660 **私有**寄存器表（2026-09-25，S2-0 运行时切格式用）

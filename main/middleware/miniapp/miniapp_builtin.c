@@ -59,6 +59,13 @@ static bool s_synced;
 static void builtin_task(void *arg)
 {
     (void)arg;
+    /* ★ 2026-12-01：先把 legacy 布局（/littlefs/miniapp 单文件或目录）迁成
+     *   /littlefs/apps 的官方包（读旧写新，旧目录保留不删）。 */
+    int migrated = mi_store_migrate_legacy();
+    if (migrated > 0) {
+        ESP_LOGI(TAG, "legacy migrated %d app(s)", migrated);
+    }
+
     int n = miniapp_builtin_sync();
     ESP_LOGI(TAG, "boot sync done: new=%d", n);
 
@@ -119,14 +126,16 @@ int miniapp_builtin_sync(void)
         }
 
         if (mi_store_exists(b->id)) {
-            /* 已存在：尺寸对得上就跳过；对不上（例如早期把 '\0' 也写进去了）就重装一次 */
-            int st_size = mi_store_size(b->id);
+            /* 已存在（DATA 覆盖或 ROM 旧版）：只按 ROM 根比对尺寸，避免被 DATA 版本误导 */
+            int st_size = mi_store_rom_size(b->id);
             if (st_size == net_len) {
                 continue;
             }
-            ESP_LOGW(TAG, "%s size %d != %d, refreshing", b->id, st_size, net_len);
+            ESP_LOGW(TAG, "%s rom size %d != %d, refreshing", b->id, st_size, net_len);
         }
-        if (mi_store_save(b->id, b->version, b->name, "", b->start + start, net_len)) {
+        /* ★ 2026-12-01：内置应用写 ROM 根（apps_rom），与用户安装的 DATA 根分离；
+         *   同 id 时 DATA 覆盖 ROM（官方 SYSTEM/DATA shadow 语义）。 */
+        if (mi_store_rom_save(b->id, b->version, b->name, "", b->start + start, net_len)) {
             ESP_LOGI(TAG, "installed builtin %s (%d B)", b->id, net_len);
             installed++;
         } else {

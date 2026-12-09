@@ -65,8 +65,11 @@ esp_err_t screen_shot_take(uint8_t **rgb565, int *w, int *h, int scale)
     void *fb[2] = { NULL, NULL };
     esp_err_t err = disp_fb_get(&fb[0], &fb[1]);
     if (err != ESP_OK || fb[0] == NULL) {
-        ESP_LOGE(TAG, "disp_fb_get failed: %s", esp_err_to_name(err));
-        return (err != ESP_OK) ? err : ESP_ERR_INVALID_STATE;
+        /* ★ 2026-12-09：BSP 的 panel 句柄在某些（重）初始化路径后会变 NULL，
+         *   抓帧不该因此整体失效 —— 退路是 flush 回调记下的"在屏缓冲"，
+         *   它在 direct/avoid_tearing 模式下就是面板 framebuffer 本身。 */
+        ESP_LOGW(TAG, "disp_fb_get failed: %s, fallback to flush-recorded buffer",
+                 esp_err_to_name(err));
     }
 
     const int dw = SCREEN_SHOT_W / scale;
@@ -89,10 +92,19 @@ esp_err_t screen_shot_take(uint8_t **rgb565, int *w, int *h, int scale)
     }
 
     screen_shot_ensure_hook();
-    /* 优先用 flush 时记下的"在屏"缓冲；首次抓图/软件旋转等异常时退回 fb[0] */
+    /* ★ 2026-12-09：这里曾试过"句柄为空就 lv_refr_now 整屏刷一次"，实测会把设备
+     *   直接打死（在 httpd 任务里强制刷新与 LVGL 任务抢刷新上下文）。因此不做
+     *   主动重刷：hook 装好后下一帧自然会把在屏缓冲记下来，第二次请求就能取到。
+     *   优先用 flush 时记下的"在屏"缓冲；首次抓图/软件旋转等异常时退回 fb[0] */
     const void *on_screen = s_on_screen_fb;
-    if (on_screen != fb[0] && on_screen != fb[1]) {
+    if (fb[0] != NULL && on_screen != fb[0] && on_screen != fb[1]) {
         on_screen = fb[0];
+    }
+    if (on_screen == NULL) {
+        ESP_LOGW(TAG, "no framebuffer yet (flush hook just installed), retry");
+        heap_caps_free(dst);
+        disp_unlock();
+        return ESP_ERR_INVALID_STATE;
     }
     const uint16_t *src = (const uint16_t *)on_screen;
     if (scale == 1) {

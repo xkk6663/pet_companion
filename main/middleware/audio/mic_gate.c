@@ -36,6 +36,9 @@
 #include "middleware/audio/media_player_service.h"
 #include "middleware/audio/rec_local_service.h"
 #include "middleware/ai/slice_client.h"
+/* ★ 2026-12-10：本模块两个任务只跑 AFE / I2S / 缓冲拷贝，不碰 flash 写，
+ *   栈全部搬到 PSRAM（3584 + 3072），把内部 RAM 还给面板 DMA 与 Page_Main 装载。 */
+#include "platform/task_ext.h"
 
 static const char *TAG = "MIC_GATE";
 
@@ -263,8 +266,8 @@ static bool gate_start_pipeline(void) {
     }
 
     s_run = true;
-    if (xTaskCreatePinnedToCore(gate_task, "mic_gate", 3584, NULL, 5,
-                                &s_task, GATE_TASK_CORE) != pdPASS) {
+    s_task = task_ext_create(gate_task, "mic_gate", 3584, NULL, 5, GATE_TASK_CORE);
+    if (s_task == NULL) {
         ESP_LOGE(TAG, "gate task create failed");
         s_run = false;
         gate_cleanup(true);
@@ -309,8 +312,8 @@ esp_err_t mic_gate_init(void) {
         return ESP_OK;
     }
     if (slice_client_ready() || slice_client_init() == ESP_OK) {
-        if (xTaskCreatePinnedToCore(gate_supervisor, "mic_gate_sup", 3072, NULL, 3,
-                                    NULL, GATE_TASK_CORE) != pdPASS) {
+        if (task_ext_create(gate_supervisor, "mic_gate_sup", 3072, NULL, 3,
+                            GATE_TASK_CORE) == NULL) {
             ESP_LOGE(TAG, "supervisor create failed");
             return ESP_ERR_NO_MEM;
         }

@@ -16,6 +16,7 @@
 #include "lvgl.h"
 #include "platform/port_bus.h"
 #include "platform/port_display.h"
+#include "platform/port_shell.h"
 
 #include "ui/ui_manager/page_manager.h"
 #include "ui/page_main.h"
@@ -54,6 +55,7 @@
 #include "middleware/mem_diag.h"
 #include "middleware/miniapp/miniapp_builtin.h"   /* ★ 内置 Lua 示例：开机装进仓库 */
 #include "middleware/miniapp/miniapp_runtime.h"   /* ★ 运行时任务提前占位（internal 栈） */
+#include "middleware/miniapp/miniapp_catalog.h"   /* ★ S17 商店目录 */
 
 static const char *TAG = "main";
 
@@ -86,7 +88,7 @@ static void on_wifi_evt(wifi_evt_t evt, const char *info)
 
     /* STA 真正拿到 IP 才开始校时/取天气；AP 热点自身不算联网 */
     if (evt == WIFI_EVT_GOT_IP) {
-        net_time_service_start();
+        net_time_service_on_got_ip();
     }
 }
 
@@ -638,29 +640,49 @@ static void face_db_probe_task(void *arg)
 typedef struct {
     const char *name;
     uint32_t    size;
+    /* ★ 2026-12-10 新增：这 1 字节回答"能不能把栈搬到 PSRAM"。
+     *   0 = 可搬（该任务自身永不调用 flash 擦写：fwrite/nvs/format/unmount）
+     *   1 = 必须留内部（它自己会写 flash；在 cache 关闭窗口里它若站在 PSRAM 上取栈必崩）
+     *   判据细节见 `main/platform/task_ext.h` 文件头。 */
+    uint8_t     must_internal;
 } task_slot_t;
 
 static const task_slot_t s_task_reg[] = {
     /* ★ 本表必须与真实创建处**逐字同步**，否则水位百分比/可缩建议全是错的。
-     *   已核对的创建处：esp_lvgl_port（本文件覆盖 12288，实测峰值 6,576 B）、
-     *   audio_service.c / net_time_service.c / camera_service.c（CAM_TASK_STACK）/
-     *   led_service.c。
-     *   ★ 2026-09-27 call/rec 阉割：record_service / udp_voice / link_manager 的
-     *     任务已随功能删除，表中对应行移除。 */
-    /* ★ 2026-09-26 按水位全面收缩（本次 [stack] 报告：可省 ~32 KB 内部 RAM）。
-     *   只缩"跑过全路径"的任务。
-     *   回退条件：回归后任一任务被判"偏紧"或出现栈溢出症状。 */
-    { "taskLVGL",       9728 },   /* 峰值 6396→6576（2026-09-28 复测），need=9864 ⇒ 略欠 512 B */
-    { "audio_task",      2048 },  /* 峰值 756 */
-    { "rec_task",        1536 },  /* §40 本地录音：SD FATFS IO，内部栈（F35）；峰值 516 ⇒ 3072→1536（2026-11-01） */
-    { "net_time",        6144 },  /* 峰值 4296（含 TLS）⇒ 8192→6144，为 BT host 让 2 KB */
-    { "cam",             3584 },  /* 两次观测大者 2140（含同步写盘路径）×1.5 */
-    { "led_task",        1536 },  /* 峰值 656 */
+     *   ★★ 2026-12-10：全表重写——旧表只有 6 行，漏掉了整个小应用/音频/AI 子系统
+     *      （miniapp 8192、mi_builtin 6144、mi_cat 5120、pet_svc 4096、fmgr 4608 …），
+     *      所以过去那份"TOTAL size=25 KB"是严重低报，真实内部栈占用约 10 万字节。
+     *      第三列 = 能否把栈搬 PSRAM（0 可搬 / 1 必须内部，判据见 task_ext.h）。 */
+    { "taskLVGL",       9728, 1 },   /* LVGL 渲染：直接写 PSRAM 帧缓冲，留内部 */
+    { "audio_task",     2048, 0 },   /* 已搬 PSRAM：只 fopen("rb") 读 WAV */
+    { "rec_task",       1536, 1 },   /* §40 本地录音：SD FATFS 写，F35 内部栈 */
+    { "net_time",      10240, 0 },   /* 已是 PSRAM 静态栈（2026-12-09 生效） */
+    { "cam",            3584, 1 },   /* 拍照会落盘 */
+    { "led_task",       2048, 0 },   /* 已搬 PSRAM */
+    { "shell",          4096, 1 },   /* launch 会读盘，且带写盘分支 */
+    { "ai_action",      7168, 1 },
+    { "fmgr",           4608, 1 },   /* 文件搬运，纯写盘 */
+    { "wp_svc",         4096, 1 },   /* 壁纸落盘 */
+    { "recvid",         4096, 1 },
+    { "mp_task",        3072, 0 },   /* 已搬 PSRAM：只读文件 + 解码 */
+    { "mic_gate",       3584, 0 },   /* 已搬 PSRAM */
+    { "mic_gate_sup",   3072, 0 },   /* 已搬 PSRAM */
+    { "mic_mon",        4096, 0 },   /* 已搬 PSRAM */
+    { "miniapp",        8192, 0 },   /* 已搬 PSRAM（安装入口已拦截写盘） */
+    { "mi_snd",         3072, 0 },   /* 已搬 PSRAM */
+    { "mi_builtin",     6144, 1 },   /* 内置 app 同步要写 littlefs */
+    { "mi_cat",         5120, 1 },
+    { "pet_svc",        4096, 1 },   /* xiaozhi 会话：保守留内部 */
+    { "pet_uplink",     3584, 0 },   /* 已搬 PSRAM：只读采集+WS 上行，无 flash 写 */
+    { "slice_up",       4096, 1 },   /* ★ 必留内部：slice_up_task → save_pending() 会
+                                      *   fopen("wb")+fwrite()+unlink() 落盘待补传切片 */
+    { "slice_retry",    3072, 1 },   /* ★ 必留内部：retry_once() → opendir/readdir + pending_prune 会 unlink */
 };
 
 static void stack_report_dump(void)
 {
     uint32_t total_size = 0, total_need = 0, total_savable = 0;
+    uint32_t movable = 0, internal_used = 0;
 
     for (size_t i = 0; i < sizeof(s_task_reg) / sizeof(s_task_reg[0]); i++) {
         const char *nm = s_task_reg[i].name;
@@ -668,6 +690,8 @@ static void stack_report_dump(void)
         TaskHandle_t h = xTaskGetHandle(nm);
 
         total_size += sz;
+        if (s_task_reg[i].must_internal) internal_used += sz;
+        else                           movable += sz;
         if (h == NULL) {
             ESP_LOGI(TAG, "[stack] %-15s size=%-6u not running", nm, (unsigned)sz);
             total_need += sz;      /* 未创建时按原尺寸计入，别虚报可省量 */
@@ -701,6 +725,11 @@ static void stack_report_dump(void)
     ESP_LOGI(TAG, "[stack] TOTAL size=%u B | by-watermark need=%u B | 可省=%u B | tasks=%u",
              (unsigned)total_size, (unsigned)total_need,
              (unsigned)total_savable, (unsigned)uxTaskGetNumberOfTasks());
+    /* ★ 这一行是"内部 RAM 还剩多少可挖"的总账：
+     *   movable = 表里标 0 的任务栈合计（已搬 PSRAM 的也在里面，搬完就不再占内部）；
+     *   internal_used = 标 1 的任务栈合计（只能靠水位法裁尺寸）。 */
+    ESP_LOGI(TAG, "[stack] movable(PSRAM-ok)=%u B | must-internal=%u B",
+             (unsigned)movable, (unsigned)internal_used);
 }
 
 static void stack_hwm_cb(lv_timer_t *t)
@@ -778,6 +807,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(fs_service_mount());
     MEM_STAGE(TAG, "after fs_service_mount");
+
 
     /* ★ 2026-11-29：内置 Lua 示例（贪吃蛇/2048/打砖块）在这里补装。
      *   必须异步：写 littlefs 属 cache-disabled 段，UI 任务栈和时延都扛不住
@@ -961,6 +991,28 @@ void app_main(void)
     MEM_STAGE(TAG, "after led_service_init");
     button_service_init();
     MEM_STAGE(TAG, "after button_service_init");
+
+    /* ★★ 2026-12-09：小应用运行时任务**必须在 Wi-Fi 初始化之前**建。
+     *   原来放在 PageManager_Load 之前（≈8.4 s），那时 Wi-Fi/xiaozhi/mic_gate
+     *   已经把内部堆碎到 largest≈6144 B，8 KB 栈必然创建失败 —— launch 直接
+     *   "task create failed"，所有游戏都进不去（串口 100% 复现）。
+     *   这里 largest≈98 KB，一次成功。任务体第一步就是等请求队列，不会碰
+     *   UI/display，所以提前建没有副作用；栈仍取 8 KB（5 KB 跑生态包会
+     *   Stack protection fault，16 KB 会抢 audio AFE 的连续块）。 */
+    esp_err_t mre = miniapp_runtime_start();
+    if (mre != ESP_OK) {
+        ESP_LOGW(TAG, "miniapp runtime not started: %s", esp_err_to_name(mre));
+    }
+    MEM_STAGE(TAG, "after miniapp_runtime_start (early, before Wi-Fi)");
+
+    /* ★★ 2026-12-09：net_time 任务必须**开机早期**建（此刻内部最大连续块还有 90 KB+）。
+     *   放到 GOT_IP 回调里建，实测 8.7 s 时内部 RAM 已碎到 largest≈1.6 KB，
+     *   xTaskCreatePinnedToCore(6 KB 栈) 直接失败 —— 时间永远停在 1970、天气全空，
+     *   而且没有重试，整场不再启动（串口只有 "task create failed" 一行）。
+     *   任务内部先 ulTaskNotifyTake 睡下，拿到 IP 时由 on_wifi_evt 调
+ *   net_time_service_on_got_ip() 发通知唤醒（早建阶段绝不唤醒）。 */
+    net_time_service_start();
+    MEM_STAGE(TAG, "after net_time_service_start (early, waits for GOT_IP)");
     /* ★ 顺序有讲究：先注册 wifi 事件回调，再 wifi_manager_init()（后者内部会
      * esp_wifi_start() + auto_connect）。反过来写时，开机自动连已保存路由的
      * GOT_IP 会在 wifi_manager_init() 返回前就派发完，而那时 sys_cb 还是 NULL，
@@ -994,17 +1046,25 @@ void app_main(void)
      *   ★ 失败不中断开机：FILES 页所有操作会在守卫处被拒（状态行报错）。 */
     file_mgr_init();
     MEM_STAGE(TAG, "after file_mgr_init");
-    /* ★ S5 M2/M3：MP3 播放服务（esp_player 链路惰性建，首次 PLAY 才占内存）+
-     *   小智对话服务（只建任务/队列；音频管线与网络会话在对话期才建立）。
-     *   两者都不在此占 codec —— 音频出声一律经 audio_service ext 协议仲裁。 */
     media_player_service_init();
     MEM_STAGE(TAG, "after media_player_service_init");
-    xiaozhi_service_init();
-    MEM_STAGE(TAG, "after xiaozhi_service_init");
+    /* ★★ 2026-12-09：**顺序调换** —— 监听态（MIC_GATE → AFE/双麦）必须排在
+     *   xiaozhi 之前初始化。实测 DMA 池账：
+     *     wifi 之后 DMA free=41471 → file_mgr/media 之后 31775 → **xiaozhi 之后 5455**
+     *     → mic_gate 之后 2103，AFE 打开（7.6 s）时请求 DMA 缓冲失败，退回 PSRAM，
+     *     与 RGB 面板 GDMA 抢总线 ⇒ 成片 `lcd.rgb: LCD underrun` ⇒ HP_WDT1 复位，
+     *     而且会连崩 3 次锁进 SAFE MODE（用户感知"开机就崩"）。
+     *   xiaozhi 一次吃掉 26 KB DMA 内存，把 AFE 的口粮挤没了；AFE 只吃 11 KB。
+     *   先喂 AFE，剩下的 DMA 再给 xiaozhi —— 两者都不是按需增长的常驻大头。 */
     /* ★ S10 P1：监听态。默认 MIC_GATE_ENABLE=0 ⇒ 只打一行 disabled，零行为变化；
      *   置 1 后由监督任务在"会话空闲 + 无播放 + 无本地录音"时占麦做 VAD 切片。 */
     mic_gate_init();
     MEM_STAGE(TAG, "after mic_gate_init");
+    /* ★ S5 M2/M3：MP3 播放服务（esp_player 链路惰性建，首次 PLAY 才占内存）+
+     *   小智对话服务（只建任务/队列；音频管线与网络会话在对话期才建立）。
+     *   两者都不在此占 codec —— 音频出声一律经 audio_service ext 协议仲裁。 */
+    xiaozhi_service_init();
+    MEM_STAGE(TAG, "after xiaozhi_service_init");
     /* ★ S2a/S2b：拍照与录像服务。两者都**不建常驻任务**
      *   （拍照/录像时才建一次性任务，收尾完即删），所以这里不占内部 RAM：
      *   - capture_service_init 只是把状态归零；
@@ -1040,6 +1100,15 @@ void app_main(void)
     /* UI framework */
     PageManager_Init();
     MEM_STAGE(TAG, "after PageManager_Init");
+
+    /* ★ 小应用运行时任务已提前到 button_service_init 之后创建（见上），
+     *   这里不再重复调用（miniapp_runtime_start 幂等，仅作保险）。 */
+    MEM_STAGE(TAG, "before main page load (miniapp runtime already up)");
+    /* ★ 2026-12-10：在这里打一次全任务栈水位总表。
+     *   理由：崩溃点正是 Page_Main 装载，而周期性 [stack] 报表 30 s 才出一次，
+     *   永远等不到。放在这里 = 拿到"崩溃前一帧"的真实 hwm，用来判断
+     *   哪些任务该缩、哪些该搬 PSRAM（判据见 task_ext.h）。 */
+    stack_report_dump();
     /* ★ 2026-11-20：上电直接进主界面（CAM 页 = 页 0，建页后自动拉起预览），
      *   不再先装 Page_Splash 等用户上滑。Page_Splash 改为"按需拉起的屏保页"
      *   （SET 长按 ≥3 s），页面不再常驻；粒子 canvas 缓冲在主页建页时预分配一次、
@@ -1047,21 +1116,25 @@ void app_main(void)
     PageManager_Load(&Page_Main);       /* stack root */
     MEM_STAGE(TAG, "after main page load");
 
-    /* ★ 小应用运行时任务必须在这里建：开机后段 internal 只剩 ~16 KB 且被切碎，
-     *   等到用户点开 APPS 再 xTaskCreate(8 KB 内部栈) 基本必失败
-     *   （2026-11-29 实测 task create failed → 所有小应用都打不开）。
-     *   此刻 largest 还有 ~19 KB，先占下 8 KB，任务平时只在队列上睡。 */
-    esp_err_t mre = miniapp_runtime_start();
-    if (mre != ESP_OK) {
-        ESP_LOGW(TAG, "miniapp runtime not started: %s", esp_err_to_name(mre));
-    }
-    MEM_STAGE(TAG, "after miniapp_runtime_start");
+    /* S17：商店目录缓存（SD 优先）。只读一次 .catalog.json，不联网。 */
+    mi_catalog_init();
 
     /* ★ P0：走到这里说明 FS/显示/音频/Wi-Fi/Web/UI 全链路都活着，
      *   清掉启动失败计数；下一次若在到达这里之前崩，计数会重新累计。 */
     boot_guard_mark_ready();
 
-    ESP_LOGI(TAG, "boot done, CAM tab active (camera autostart armed)");
+    /* ★ 2026-12-09：主任务栈的真实水位。主栈只服务 app_main 这一段初始化，
+     *   返回后整块释放，但开机峰值恰好在它身上 —— CONFIG_ESP_MAIN_TASK_STACK_SIZE
+     *   每多 1 KB 就是从 Wi-Fi/DMA 池里抢 1 KB。这里打出 hwm，做完整个启动链后
+     *   的真实余量，用数据决定这一项该给多少。 */
+    ESP_LOGI(TAG, "[stack] main hwm=%u B (configured %d B)",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             CONFIG_ESP_MAIN_TASK_STACK_SIZE);
+
+    /* ★ 无局域网时的闭环入口：UART0 命令行（help 看命令表）。 */
+    port_shell_init();
+
+    ESP_LOGI(TAG, "boot done, CAM tab active (camera on-demand, tap START)");
 
 #if PANEL_PROBE_ENABLE
     /* ★ 放在最后启动：不污染上面的开机分步内存账单（探针自己吃 16 KB 内部 RAM）。 */

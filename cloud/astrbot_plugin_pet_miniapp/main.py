@@ -69,8 +69,17 @@ sound.beep(freq, ms)                  音效；freq 60-4000，ms 30-120；两次
 app.exit()                            退出应用到主界面（MODE 键里调）
 
 生命周期：必须定义**全局** on_tick(dt)（dt≈20ms）；可选**全局** on_start()；
-         可选 on_button_click(k,e) / on_touch(x,y,e)（与 pop 轮询二选一，别混用）。
+         按键回调二选一（新代码用 on_button）：
+           on_button(k, e)          k:0=SET 1=MODE 2=VOL- 3=VOL+；e:0按下1抬起2单击3双击4长按结束
+           on_button_click(name)    老写法仍兼容，name="set"/"mode"/"vol_down"/"vol_up"
+         可选 on_touch(x,y,e)。与 pop 轮询二选一，别混用。
          ★ 不要写 local function on_tick / local function on_start —— local 不可见，等于没定义。
+
+包格式：设备按 ESP-Claw 官方 App 包（launcher.json + scripts/ + assets/）安装。
+        云端会自动生成 launcher.json（entry=scripts/main.lua、display_name、catalog），
+        **你只写这一段 Lua 源码**，不要自己写 launcher.json / _metadata.json，也不要写 require 多文件。
+        ★ require 在设备上是关闭的：写了 require("lvgl") 这类，设备会在**安装阶段**直接拒绝
+          （回执 unsupported_module:lvgl）。需要图形能力就用上面的 screen.*，不要引入任何模块。
 
 硬限制：图元 <=128/帧；文本 <=40 条/帧；单条文本 <=127B；Lua 堆 256KB；
        单次 on_tick 控制在 15ms 内，禁止死循环/sleep；源码建议 <=8KB（硬上限 64KB）。
@@ -110,13 +119,16 @@ API 速查表：
 
 TOOL_ARGS = [
     {"type": "string", "name": "name",
-     "description": "应用显示名，中文 2-8 个字，会显示在屏幕上"},
+     "description": "应用显示名，中文 2-8 个字，会显示在屏幕和 APPS 列表上"},
     {"type": "string", "name": "code",
-     "description": "完整 Lua 源码（含 on_start/on_tick），直接可执行，不要 Markdown 代码块"},
+     "description": "完整 Lua 源码（含 on_start/on_tick），直接可执行，不要 Markdown 代码块；"
+                    "不要写 launcher.json（云端自动生成）"},
     {"type": "string", "name": "id",
      "description": "应用标识，小写字母/数字/-/_，1-64 位；不填则按名字自动生成"},
     {"type": "string", "name": "version",
      "description": "版本号，字母数字/./_/-，≤16 位；不填用 v1"},
+    {"type": "string", "name": "description",
+     "description": "一句话说明这个应用做什么（会写进 launcher.json 的 catalog，用于生态商店和列表页），≤60 字"},
 ]
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -136,6 +148,23 @@ REASON_MAP = {
     "too_large": "源码超过设备上限（64KB），已拒绝，旧应用保持不变。",
     "http_fail": "设备下载源码失败（网络或网关地址不可达），旧应用保持不变。",
     "bad_source": "Lua 编译失败（语法错误），设备已回滚，旧应用保持不变。请按速查表修正后重试。",
+    # ---- v2 目录包（apps_install）----
+    "bad_manifest": "设备取不到或读不懂包清单 _metadata.json（可能网关地址不可达/包没发布成功），"
+                    "旧应用保持不变。",
+    "bad_files": "包清单里的文件路径非法或文件数量超限，设备拒绝安装，旧应用保持不变。",
+    "no_manifest": "包里没有 launcher.json，不符合 ESP-Claw App 包规范，设备拒绝安装。",
+    "manifest_field": "launcher.json 字段不合法（schema_version/id/entry/args/order/visible 有错），"
+                      "设备拒绝安装。",
+    "manifest_invalid": "launcher.json 不是合法 JSON，设备拒绝安装。",
+    "entry_missing": "launcher.json 里的 entry 在包里找不到，设备拒绝安装。",
+    "pkg_write": "设备写 staging 目录失败（多半是 littlefs 空间不足），旧应用保持不变。",
+    "pkg_bad_size": "整包超过设备上限（96KB）或包内文件为空，已拒绝。",
+    "bad_pkg": "设备校验包结构失败，已拒绝，旧应用保持不变。",
+    # ---- 能力预检（生态互通用）----
+    "unsupported_module": "这个包依赖本机没有的模块（生态包里常见 lvgl / storage / json / thread），"
+                          "设备在安装阶段就拒绝了，旧应用保持不变。要用得改成 screen/input/touch/sound API 重写。",
+    "require_style": "这个包用 require(...) 加载模块，本机不开放 require 加载，设备在安装阶段就拒绝。"
+                     "把 require 那一行删掉、直接用全局变量即可。",
 }
 
 
@@ -167,6 +196,8 @@ class PetMiniapp(Star):
             self.deploy_timeout = max(20, min(180, int(self.config.get("deploy_timeout") or 60)))
         except (TypeError, ValueError):
             self.deploy_timeout = 60
+        # v2：走 /apps/deploy（官方 App 包格式）；关掉则回落旧 /miniapp/deploy（单文件）
+        self.use_app_package = bool(self.config.get("use_app_package", True))
 
         self._tool_on = False
         self._last_deploy: dict = {}
@@ -337,9 +368,14 @@ class PetMiniapp(Star):
             }, ensure_ascii=False)
 
         payload = {"session_id": sid, "id": app_id, "version": version,
-                   "name": name, "code": code, "timeout": self.deploy_timeout}
+                   "name": name,
+                   "description": str(kwargs.get("description") or "").strip()[:120] or f"{name}：Lua 小应用",
+                   "code": code,
+                   "files": [{"path": "scripts/main.lua", "text": code}],
+                   "timeout": self.deploy_timeout}
+        path = "/apps/deploy" if self.use_app_package else "/miniapp/deploy"
         try:
-            res = await self._gw("POST", "/miniapp/deploy", payload, self.deploy_timeout + 15)
+            res = await self._gw("POST", path, payload, self.deploy_timeout + 15)
         except urllib.error.HTTPError as e:
             detail = ""
             try:
@@ -370,8 +406,20 @@ class PetMiniapp(Star):
             j = {}
         ok = bool(res.get("ok"))
         human = REASON_MAP.get(dev_reason, "")
+        if not human and dev_reason.startswith(("unsupported_module", "require_style")):
+            mod = dev_reason.split(":", 1)[1] if ":" in dev_reason else ""
+            if dev_reason.startswith("require_style"):
+                human = (f"包用了 require(\"{mod}\")，本机不开放 require 加载；"
+                         f"删掉那行、直接用全局 {mod} 就能跑。设备已拒绝安装，旧应用保持不变。")
+            else:
+                human = (f"这个包依赖模块 {mod}，本机没有（生态包里常见 lvgl/storage/json/thread）。"
+                         "设备在安装阶段就拒绝了，旧应用保持不变；要用得改成 screen/input/touch/sound API。")
+        if not human and dev_reason.startswith("commit_"):
+            human = f"设备切换包目录失败（{dev_reason}），旧应用保持不变。"
         out = {"ok": ok, "app": {"id": app_id, "name": name, "version": version},
-               "device": sid, "url": (res.get("published") or {}).get("url", ""),
+               "device": sid,
+               "url": (res.get("published") or {}).get("package_url")
+                      or (res.get("published") or {}).get("url", ""),
                "device_said": data[:300]}
         if ok:
             out["message"] = f"已装到设备并跑起来了：{name}（{app_id} / {version}）"

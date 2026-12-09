@@ -1,6 +1,7 @@
 -- snake.lua  贪吃蛇（四键转向）
 -- 键位：SET=左  MODE=右  VOL-=下  VOL+=上；死亡后按任意键重开
-local COLS, ROWS, CELL, BX, BY = 28, 17, 24, 36, 30
+-- ★ 全屏版：28×16 格 × 28px = 784×448，棋盘外扩到 800×480（顶部留 HUD 行）
+local COLS, ROWS, CELL, BX, BY = 28, 16, 28, 8, 28
 
 local snake, dir, ndir, food, score, dead, acc, name
 local paused, tx0, ty0, swipe_lock
@@ -118,7 +119,7 @@ function on_tick(dt)
     screen.rect(BX - 4, BY - 4, COLS * CELL + 8, ROWS * CELL + 8, 0x1A2130)
     local f = ((food.x - 1) * CELL) + BX
     local g = ((food.y - 1) * CELL) + BY
-    screen.circle(f + 12, g + 12, 9, 0xFF6B6B)
+    screen.circle(f + 14, g + 14, 10, 0xFF6B6B)
 
     for i = 1, #snake do
         local s = snake[i]
@@ -129,9 +130,9 @@ function on_tick(dt)
 
     screen.text(36, 4, string.format("%s  SCORE %d  LEN %d", name, score, #snake), 14, 0xFFFFFF)
     if dead then
-        screen.text(300, 220, "GAME OVER", 14, 0xFF8A8A)
+        screen.text(340, 226, "GAME OVER", 20, 0xFF8A8A)
     elseif paused then
-        screen.text(300, 220, "PAUSED", 20, 0xFFD166)
+        screen.text(340, 226, "PAUSED", 20, 0xFFD166)
     else
     end
     screen.present()

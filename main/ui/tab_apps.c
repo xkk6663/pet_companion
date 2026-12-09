@@ -53,6 +53,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "lvgl.h"
 
 #include "tab_apps.h"
@@ -61,8 +62,10 @@
 #include "page_manager.h"
 #include "page_main.h"
 #include "page_miniapp.h"
+#include "page_store.h"
 #include "middleware/miniapp/miniapp_runtime.h"
 #include "middleware/miniapp/miniapp_store.h"
+#include "middleware/miniapp/miniapp_icon.h"
 
 LV_FONT_DECLARE(lv_font_cn_20);
 
@@ -84,7 +87,9 @@ static lv_obj_t   *s_del_btn;
 static lv_obj_t   *s_del_lbl;
 static lv_timer_t *s_timer;
 
-static mi_app_info_t s_apps[APPS_LIST_MAX];
+/* mi_app_info_t 涨到 ~480B（entry/icon/requires 字段），32 条静态表要 15KB 内部 RAM；
+ * 开机后内部 DRAM 只剩 ~30KB，这里改放 PSRAM（懒分配，不占 .bss）。 */
+static mi_app_info_t *s_apps;
 static lv_obj_t *s_rows[APPS_LIST_MAX];
 static void select_style(void);
 static int  s_count;
@@ -102,6 +107,9 @@ static void open_idx(int idx);
 
 static void reload_store(void)
 {
+    if (s_apps == NULL) {
+        return;
+    }
     /* ★ 2026-11-29：原来这里开了 mi_app_info_t tmp[APPS_LIST_MAX] 局部数组，
      *   sizeof(mi_app_info_t)=136B × 64 ≈ 8.7KB，直接把 UI(main) 任务栈打穿
      *   （panic: Stack protection fault，SP 越界 1.4KB）。现在直接扫进静态表。 */
@@ -112,7 +120,14 @@ static void reload_store(void)
     if (n > APPS_LIST_MAX) {
         n = APPS_LIST_MAX;
     }
-    s_count = n;
+    /* 官方 visible 语义：false 的条目仍可被 API 列出，但 APPS 列表不显示 */
+    int vis = 0;
+    for (int i = 0; i < n; i++) {
+        if (s_apps[i].visible) {
+            s_apps[vis++] = s_apps[i];
+        }
+    }
+    s_count = vis;
 
     char sig[96];
     size_t used = 0;
@@ -163,6 +178,16 @@ static void row_click_cb(lv_event_t *e)
     select_style();          /* 只改边框，不重建行 —— 重建会把列表滚回顶部 */
 }
 
+static void store_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) {
+        return;
+    }
+    if (PageManager_GetCurrent() == &Page_Main) {
+        PageManager_Load(&Page_Store);
+    }
+}
+
 static lv_obj_t *row_build(int idx)
 {
     const mi_app_info_t *a = &s_apps[idx];
@@ -170,7 +195,7 @@ static lv_obj_t *row_build(int idx)
     bool running = (cur != NULL && cur[0] != '\0' && strcmp(cur, a->id) == 0);
 
     lv_obj_t *row = lv_obj_create(s_list);
-    lv_obj_set_size(row, 720, 64);
+    lv_obj_set_size(row, 720, 72);
     lv_obj_set_style_bg_color(row, COL_CARD, 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(row, (idx == s_sel) ? COL_CYAN : COL_BORDER, 0);
@@ -182,13 +207,43 @@ static lv_obj_t *row_build(int idx)
     lv_obj_set_user_data(row, (void *)(intptr_t)idx);
     lv_obj_add_event_cb(row, row_click_cb, LV_EVENT_CLICKED, NULL);
 
+    /* S17：64×64 图标（SD/生态包有 icon.jpg；内置/旧包没有就画占位） */
+    const lv_image_dsc_t *dsc = mi_icon_get(a->id, "assets/icon.jpg");
+    if (dsc != NULL) {
+        lv_obj_t *img = lv_image_create(row);
+        lv_image_set_src(img, dsc);
+        lv_obj_set_pos(img, 4, 4);
+    } else {
+        lv_obj_t *ph = lv_obj_create(row);
+        lv_obj_set_size(ph, 64, 64);
+        lv_obj_set_pos(ph, 4, 4);
+        lv_obj_set_style_bg_color(ph, COL_DARK, 0);
+        lv_obj_set_style_radius(ph, 8, 0);
+        lv_obj_clear_flag(ph, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *t = lv_label_create(ph);
+        lv_label_set_text(t, "LUA");
+        lv_obj_set_style_text_font(t, UI_FONT, 0);
+        lv_obj_set_style_text_color(t, COL_SUBTEXT, 0);
+        lv_obj_center(t);
+    }
+
     lv_obj_t *name = lv_label_create(row);
     /* 运行中只靠绿色字，不加 [运行中] 后缀（保持列表干净） */
     lv_label_set_text(name, a->name);
     lv_obj_set_style_text_font(name, cjk_font(), 0);
     lv_obj_set_style_text_color(name, running ? COL_GREEN : COL_TEXT, 0);
-    /* ★ 只显示应用名（用户反馈：id/版本/大小那行又挤又丑，全去掉） */
-    lv_obj_align(name, LV_ALIGN_LEFT_MID, 18, 0);
+    lv_obj_set_pos(name, 82, 6);
+
+    /* 来源小字：SD / 内置 / 旧版 —— 一眼看出能不能删、从哪来 */
+    const char *src = a->on_sd ? "SD" : (a->builtin ? "内置" : "本地");
+    char sub[160];
+    snprintf(sub, sizeof(sub), "%.60s · %s", a->id, src);
+    lv_obj_t *sl = lv_label_create(row);
+    lv_label_set_text(sl, sub);
+    lv_obj_set_style_text_font(sl, cjk_font(), 0);
+    lv_obj_set_style_text_color(sl, running ? COL_GREEN : COL_SUBTEXT, 0);
+    lv_obj_set_pos(sl, 82, 36);
+
     return row;
 }
 
@@ -278,6 +333,13 @@ static void del_cb(lv_event_t *e)
         return;
     }
 
+    if (a->builtin) {
+        /* 官方 SYSTEM 根语义：内置应用只读，删除入口直接拒绝 */
+        s_del_armed = false;
+        lv_label_set_text(s_del_lbl, "内置不可删");
+        lv_obj_set_style_text_font(s_del_lbl, cjk_font(), 0);
+        return;
+    }
     bool ok = mi_store_remove(a->id);
     s_del_armed = false;
     ESP_LOGI(TAG, "remove %s -> %d", a->id, ok);
@@ -312,12 +374,26 @@ static void tick_cb(lv_timer_t *t)
 {
     (void)t;
     refresh_ui();
+    /* 商店安装完成会 bump 变更序号：这里自动重扫，列表立刻出现新应用 */
+    static uint32_t s_seq;
+    uint32_t seq = mi_store_change_seq();
+    if (seq != s_seq) {
+        s_seq = seq;
+        reload_store();
+    }
 }
 
 /* ------------------------------------------------------------------ 生命周期 */
 
 void tab_apps_create(lv_obj_t *parent)
 {
+    if (s_apps == NULL) {
+        s_apps = heap_caps_malloc(sizeof(mi_app_info_t) * APPS_LIST_MAX,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        ESP_LOGI(TAG, "apps table: %s (%u B)",
+                 s_apps ? "psram" : "FAIL",
+                 (unsigned)(sizeof(mi_app_info_t) * APPS_LIST_MAX));
+    }
     s_root = parent;
     s_sig[0] = '\0';
     s_sel = -1;
@@ -334,7 +410,20 @@ void tab_apps_create(lv_obj_t *parent)
     lv_obj_set_style_text_color(title, COL_TEXT, 0);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 4, 0);
 
-    /* 右上角：删除（选中行后可用；连点两次确认） */
+    /* 右上角：商店（独立页） + 删除（选中行后可用；连点两次确认） */
+    lv_obj_t *store_btn = lv_btn_create(parent);
+    lv_obj_set_size(store_btn, 108, 38);
+    lv_obj_align(store_btn, LV_ALIGN_TOP_RIGHT, -128, -2);
+    lv_obj_set_style_bg_color(store_btn, COL_CARD, 0);
+    lv_obj_set_style_bg_opa(store_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(store_btn, 8, 0);
+    lv_obj_add_event_cb(store_btn, store_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *store_lbl = lv_label_create(store_btn);
+    lv_label_set_text(store_lbl, "商店");
+    lv_obj_set_style_text_font(store_lbl, cjk_font(), 0);
+    lv_obj_set_style_text_color(store_lbl, COL_CYAN, 0);
+    lv_obj_center(store_lbl);
+
     s_del_btn = lv_btn_create(parent);
     lv_obj_set_size(s_del_btn, 108, 38);
     lv_obj_align(s_del_btn, LV_ALIGN_TOP_RIGHT, -2, -2);
@@ -350,7 +439,7 @@ void tab_apps_create(lv_obj_t *parent)
 
     /* 列表区（可滚动） */
     s_list = lv_obj_create(parent);
-    lv_obj_set_size(s_list, 736, 330);
+    lv_obj_set_size(s_list, 736, 352);
     lv_obj_align(s_list, LV_ALIGN_TOP_MID, 0, 40);
     lv_obj_set_style_bg_opa(s_list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_list, 0, 0);

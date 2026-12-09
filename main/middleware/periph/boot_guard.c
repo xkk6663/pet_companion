@@ -29,6 +29,7 @@
 
 static bool s_safe_mode;
 static uint32_t s_count;
+static bool s_store_broken;   /* 计数写不进 NVS（分区写满/坏）时置位：一律不进安全模式 */
 
 static esp_err_t nvs_open_retry(nvs_handle_t *out)
 {
@@ -48,12 +49,26 @@ static esp_err_t nvs_open_retry(nvs_handle_t *out)
 static void store_count(uint32_t cnt)
 {
     nvs_handle_t h;
-    if (nvs_open_retry(&h) != ESP_OK) {
-        ESP_LOGW(TAG, "nvs open failed, failure counter not persisted");
+    esp_err_t e = nvs_open_retry(&h);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "nvs open failed (%s), failure counter not persisted",
+                 esp_err_to_name(e));
         return;
     }
-    nvs_set_u32(h, BOOT_GUARD_KEY_CNT, cnt);
-    nvs_commit(h);
+    /* ★ 2026-12-09：以前不查返回值 —— NVS 写满（分区只有 24 KB，Wi-Fi/设置/计数
+     *   都在里面）时 set/commit 静默失败，计数永远停在旧值，于是
+     *   /api/recovery/clear 表面上返回 ok、重启后仍旧进安全模式（实机踩到，
+     *   表现为"清不掉、开机黑屏卡死"）。这里必须把失败暴露出来。 */
+    esp_err_t es = nvs_set_u32(h, BOOT_GUARD_KEY_CNT, cnt);
+    esp_err_t ec = (es == ESP_OK) ? nvs_commit(h) : es;
+    if (es != ESP_OK || ec != ESP_OK) {
+        ESP_LOGE(TAG, "nvs write failed (set=%s commit=%s) -> counter NOT saved, "
+                 "NVS likely full; treat counter as unreliable",
+                 esp_err_to_name(es), esp_err_to_name(ec));
+        s_store_broken = true;
+    } else if (cnt == 0) {
+        s_store_broken = false;
+    }
     nvs_close(h);
 }
 
@@ -67,18 +82,28 @@ void boot_guard_init(void)
         if (cnt < BOOT_GUARD_MAX) {
             cnt++;
         }
-        nvs_set_u32(h, BOOT_GUARD_KEY_CNT, cnt);
-        nvs_commit(h);
+        /* 读回来再写：失败就说明 NVS 已经写不进去了（分区满），
+         * 此时"计数"不可信，宁可正常开机也不要把人锁在黑屏安全模式里。 */
+        esp_err_t es = nvs_set_u32(h, BOOT_GUARD_KEY_CNT, cnt);
+        esp_err_t ec = (es == ESP_OK) ? nvs_commit(h) : es;
+        if (es != ESP_OK || ec != ESP_OK) {
+            ESP_LOGE(TAG, "nvs write failed (set=%s commit=%s): failure counter is "
+                     "unreliable -> skip safe mode this boot",
+                     esp_err_to_name(es), esp_err_to_name(ec));
+            s_store_broken = true;
+        }
         nvs_close(h);
     } else {
         ESP_LOGW(TAG, "nvs unavailable: safe mode disabled this boot");
+        s_store_broken = true;
     }
 
     s_count = cnt;
-    s_safe_mode = (cnt >= BOOT_GUARD_LIMIT);
+    s_safe_mode = (!s_store_broken) && (cnt >= BOOT_GUARD_LIMIT);
 
-    ESP_LOGW(TAG, "reset_reason=%d fail_count=%u safe_mode=%d",
-             (int)esp_reset_reason(), (unsigned)s_count, (int)s_safe_mode);
+    ESP_LOGW(TAG, "reset_reason=%d fail_count=%u safe_mode=%d store_broken=%d",
+             (int)esp_reset_reason(), (unsigned)s_count, (int)s_safe_mode,
+             (int)s_store_broken);
 }
 
 bool boot_guard_should_enter_safe_mode(void)

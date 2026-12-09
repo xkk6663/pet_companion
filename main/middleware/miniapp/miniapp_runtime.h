@@ -48,14 +48,30 @@ esp_err_t miniapp_runtime_install(const char *id, const char *version,
                                   char *verdict, size_t verdict_cap,
                                   uint32_t timeout_ms);
 
+/**
+ * @brief v2：按 ESP-Claw 官方 App 包格式安装（清单 + 逐文件 + staging）
+ *
+ * base_url 指向包根目录（例如 http://host/static/apps/<id>），运行时先取
+ * `_metadata.json`，再逐个 GET files[] 到 staging，校验后原子切换；坏包不进仓库。
+ * 兼容官方商店包（无 file_meta 时退化为下载成功 + 清单校验）。
+ *
+ * @param total_size manifest 里的 total_size（0 表示不预检）
+ * @param timeout_ms 默认 25000（多文件公网下载比单文件慢）
+ */
+esp_err_t miniapp_runtime_install_pkg(const char *id, const char *version,
+                                      const char *name, const char *base_url,
+                                      int total_size,
+                                      char *verdict, size_t verdict_cap,
+                                      uint32_t timeout_ms);
+
 /** 当前是否有应用在跑（给 UI/日志用）。 */
 bool miniapp_runtime_is_active(void);
 
 /**
  * @brief M2-1：从本地仓库离线启动一个已安装应用（不联网）
  *
- * 与 install 的区别：源码来自 /littlefs/miniapp/<id>/（miniapp_store），
- * 直接编译试跑 + 压宿主页 + 首帧屏障；适合 APPS tab 点选、"重启后继续用"。
+ * 与 install 的区别：源码来自 /littlefs/apps/<id>/（miniapp_store，按 launcher.json 的
+ * entry 定位），直接编译试跑 + 压宿主页 + 首帧屏障；适合 APPS tab 点选、"重启后继续用"。
  */
 esp_err_t miniapp_runtime_launch(const char *id, char *verdict, size_t verdict_cap,
                                  uint32_t timeout_ms);
@@ -102,6 +118,25 @@ int miniapp_touch_count(void);
 
 /** 诊断：累计收到的按键 / 触点事件数（自检端点用）。 */
 void miniapp_input_stats(int *keys, int *touches);
+
+/* ============================================================
+ *  S17：生态包（claw 模式）支持
+ * ============================================================ */
+
+/** true = 正在跑的应用是“自持主循环”的生态包（display facade 那套）。 */
+bool miniapp_runtime_is_claw_mode(void);
+
+/** true = 宿主页已请求退出，Lua 侧的 delay/screen 应尽快抛 "stopped"。 */
+bool miniapp_runtime_stop_requested(void);
+
+/** 当前应用所在目录（SD 包就是 /sdcard/apps/<id>；无应用返回 NULL）。 */
+const char *miniapp_runtime_app_dir(void);
+
+/**
+ * 触点快照（display:touch() 用）：每个 id 只回最后一个坐标。
+ * @return 有效点数（≤ max）
+ */
+int miniapp_runtime_touch_snapshot(int ids[], int xs[], int ys[], int max);
 
 /* ============================================================
  *  应用主动退出（Lua: app.exit()）——宿主页注册一个"请求退出"回调

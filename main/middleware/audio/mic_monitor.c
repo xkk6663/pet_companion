@@ -26,6 +26,8 @@
 #include "esp_timer.h"
 
 #include "mic_monitor.h"
+/* 栈放 PSRAM：本任务只做 FFT + 快照，不写 flash（4 KB 从内部 RAM 让出） */
+#include "platform/task_ext.h"
 
 static const char *TAG = "MIC_MON";
 
@@ -174,7 +176,7 @@ esp_err_t mic_monitor_init(void)
     s_local_vad = false;
     s_last_voice_us = esp_timer_get_time();
 
-    if (xTaskCreate(mic_mon_task, "mic_mon", 4096, NULL, 3, NULL) != pdPASS) {
+    if (task_ext_create(mic_mon_task, "mic_mon", 4096, NULL, 3, tskNO_AFFINITY) == NULL) {
         ESP_LOGE(TAG, "mic_mon task create failed");
         goto _fail;
     }

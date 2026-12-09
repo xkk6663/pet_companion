@@ -26,7 +26,8 @@
 #define TAG "AI_MINIAPP"
 
 /* 工具名与动作名：self.miniapp.install → miniapp_install（act_from_mcp 转换） */
-#define TOOL_INSTALL "self.miniapp.install"
+#define TOOL_INSTALL      "self.miniapp.install"
+#define TOOL_APPS_INSTALL "self.miniapp.apps_install"   /* → apps_install（v2 目录包） */
 
 /* 与运行时 MINIAPP_MAX_SOURCE_BYTES 一致（miniapp_runtime.h 的 MI_MAX_SRC） */
 #define MINIAPP_MAX_SOURCE_BYTES 65536
@@ -105,6 +106,43 @@ static esp_mcp_value_t cb_install(const esp_mcp_property_list_t *props)
     return esp_mcp_value_create_string(s_ret);
 }
 
+/**
+ * v2：按 ESP-Claw 官方 App 包格式安装。
+ * base_url 指向包根（<base_url>/_metadata.json + files[]），设备逐文件下载后原子切换。
+ */
+static esp_mcp_value_t cb_apps_install(const esp_mcp_property_list_t *props)
+{
+    const char *id = esp_mcp_property_list_get_property_string(props, "id");
+    const char *ver = esp_mcp_property_list_get_property_string(props, "version");
+    const char *name = esp_mcp_property_list_get_property_string(props, "name");
+    const char *base = esp_mcp_property_list_get_property_string(props, "base_url");
+    int size = esp_mcp_property_list_get_property_int(props, "size");
+
+    if (!id_ok(id)) {
+        snprintf(s_ret, sizeof(s_ret), "{\"ok\":false,\"reason\":\"bad_id\"}");
+        return esp_mcp_value_create_string(s_ret);
+    }
+    if (base == NULL || (strncmp(base, "http://", 7) != 0 && strncmp(base, "https://", 8) != 0) ||
+        strlen(base) >= 250) {
+        snprintf(s_ret, sizeof(s_ret), "{\"ok\":false,\"reason\":\"bad_url\"}");
+        ESP_LOGW(TAG, "apps_install rejected: bad base_url");
+        return esp_mcp_value_create_string(s_ret);
+    }
+    if (size < 0 || size > 98304) {          /* MI_APP_MAX_PKG_BYTES */
+        snprintf(s_ret, sizeof(s_ret), "{\"ok\":false,\"reason\":\"bad_size\"}");
+        return esp_mcp_value_create_string(s_ret);
+    }
+
+    ESP_LOGI(TAG, "apps_install -> runtime: id=%s v=%s base=%s size=%d", id,
+             ver != NULL ? ver : "?", base, size);
+    esp_err_t err = miniapp_runtime_install_pkg(id, ver, name, base, size,
+                                                s_ret, sizeof(s_ret), 25000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "runtime apps_install err=%s verdict=%s", esp_err_to_name(err), s_ret);
+    }
+    return esp_mcp_value_create_string(s_ret);
+}
+
 static esp_err_t add_tool(esp_mcp_t *mcp, const char *name, const char *desc,
                           esp_mcp_tool_callback_t cb,
                           esp_mcp_property_t *const *props, int n_props)
@@ -137,14 +175,29 @@ esp_err_t ai_miniapp_attach(esp_mcp_t *mcp)
     esp_mcp_property_t *props[] = { p_id, p_ver, p_name, p_url, p_size, p_hash };
 
     esp_err_t ret = add_tool(mcp, TOOL_INSTALL,
-        "安装并运行一个 Lua 小应用。传 http(s) 源码地址、字节数与 md5；设备下载校验后"
-        "替换当前应用。屏幕 800x480，按键 set/mode/vol+/vol-，有灯和扬声器。",
+        "安装并运行一个 Lua 小应用（单文件，legacy）。传 http(s) 源码地址、字节数与 md5；"
+        "设备下载校验后替换当前应用。屏幕 800x480，按键 set/mode/vol+/vol-，有灯和扬声器。",
         cb_install, props, 6);
-
     if (ret != ESP_OK) {
-        /* add_tool 失败时 tool 已被 SDK 接管或未创建，属性对象随 tool 释放，
-         * 这里只回错误，不做额外 free，避免二次释放（见 ai_device.c 同写法）。 */
         ESP_LOGE(TAG, "miniapp tool attach failed");
+        return ret;
+    }
+
+    /* v2：官方 App 包（launcher.json + scripts/ + assets/），优先用它 */
+    esp_mcp_property_t *p_bid = esp_mcp_property_create_with_string("id", "");
+    esp_mcp_property_t *p_bver = esp_mcp_property_create_with_string("version", "1");
+    esp_mcp_property_t *p_bname = esp_mcp_property_create_with_string("name", "小应用");
+    esp_mcp_property_t *p_base = esp_mcp_property_create_with_string("base_url", "");
+    esp_mcp_property_t *p_bsize = esp_mcp_property_create_with_int("size", 0);
+    esp_mcp_property_t *bprops[] = { p_bid, p_bver, p_bname, p_base, p_bsize };
+
+    ret = add_tool(mcp, TOOL_APPS_INSTALL,
+        "按 ESP-Claw 官方 App 包格式安装：base_url 指向包根目录（其下有 _metadata.json、"
+        "launcher.json、scripts/、assets/），设备逐文件下载、校验清单后原子切换。"
+        "优先于单文件安装；屏幕 800x480，按键 set/mode/vol+/vol-，有灯和扬声器。",
+        cb_apps_install, bprops, 5);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "apps_install tool attach failed");
     }
     return ret;
 }

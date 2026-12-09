@@ -29,6 +29,7 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_netif_sntp.h"
+#include "esp_netif.h"
 #include "esp_timer.h"
 #include "platform/port_time.h"   /* 可信时间向下沉淀（唯一入口） */
 #include "cJSON.h"
@@ -43,11 +44,24 @@
 
 static const char *TAG = "NET_TIME";
 
+/* ★★ 2026-12-09：网络动作前必须确认 STA netif 真的 up。
+ *   SNTP/TLS 在 "Wi-Fi 已连上但 netif 未就绪" 的窗口里跑，会卡住协议栈并
+ *   触发硬看门狗复位（实机证据：sntp synced 之后立刻 HP_SYS_HP_WDT1_RESET）。
+ *   这个判断同时用于：任务唤醒后是否动手、循环里是否重试。 */
+static bool net_time_link_up(void)
+{
+    esp_netif_t *n = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    return (n != NULL) && esp_netif_is_netif_up(n);
+}
+
 /* ★ 2026-11-01 8192 -> 6144：本任务只做 SNTP + 和风 HTTPS 取 JSON，
  *   历史峰值 used=4296 B（含 TLS 握手，见 app/main.c 栈表注释），
  *   6144 仍留 1.8 KB 余量；省下的 2 KB 内部 RAM 让给 BT host。
- *   回退条件：`[stack]` 报表 net_time 出现 hwm < 768 B（判"偏紧"）⇒ 恢复 8192。 */
-#define NET_TIME_TASK_STACK   6144
+ *   ★★ 2026-12-09 实机回退教训：6144 在"SNTP + 和风 TLS 握手"同时跑到最深时
+ *      不够用 —— 表现为唤醒后立刻 `HP_SYS_HP_WDT1_RESET`（硬看门狗），连
+ *      "sntp synced" 之后的天气请求都活不过去。栈提回 10240（任务仍建在开机
+ *      早期，那时内部 RAM 还有 90 KB 连续块，拿得起）。 */
+#define NET_TIME_TASK_STACK   10240
 #define NET_TIME_TASK_PRIO    2   /* ★ 低于 LVGL(4)：SNTP/TLS 卡一下也不许抢 UI */
 #define NET_TIME_TASK_CORE    1   /* ★ 挪到 core1：TLS 握手是纯 CPU，放 core0 会把 LVGL 冻几秒 */
 
@@ -57,8 +71,25 @@ static const char *TAG = "NET_TIME";
 
 static SemaphoreHandle_t s_lock;         /* 保护 s_weather，服务任务写 / LVGL task 读 */
 static TaskHandle_t      s_task;
+static volatile bool     s_ip_seen;      /* 已经拿到过 IP：允许立刻唤醒校时任务 */
 static bool              s_time_valid;   /* SNTP 已校时 */
 static weather_data_t    s_weather;
+
+/* ★★ 2026-12-09：任务用"静态创建 + PSRAM 栈"，把 10 KB 内部 RAM 让给 Wi‑Fi/显示。
+ *
+ * 为什么必须这么做（实测数据）：今天把本任务从"GOT_IP 再建"改成"开机早期建"、
+ * 栈 6144→10240 之后，内部 RAM 在 wifi_manager_init 之后只剩 72 551 B（基线
+ * 88 715 B，差 16 164 B = 主任务栈 +4 608 + 本任务 +10 436）。内部一紧，
+ * SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y 就把 Wi‑Fi 大块缓冲甩进 PSRAM，和 RGB 面板
+ * 的 GDMA（800x480x2 @18 MHz ≈ 36 MB/s）抢同一条 PSRAM 总线 ⇒ 面板欠载
+ * （`lcd.rgb: LCD underrun`）⇒ S31 没有欠载自愈 ⇒ 永久错位 ⇒ 中断里刷屏 ⇒ 看门狗复位。
+ *
+ * 为什么栈可以放 PSRAM：本任务只跑 SNTP/HTTPS，不参与 DMA、不进中断、不碰 flash
+ * 擦写窗口（工程已开 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y）。
+ * 降级：PSRAM 拿不到就退回内部 RAM（宁可少 10 KB 内部，也不能让校时/天气消失）。 */
+static StaticTask_t      s_task_tcb;     /* TCB 留内部 .bss（调度器高频访问） */
+static StackType_t      *s_task_stack;   /* 栈：优先 PSRAM */
+static bool              s_task_stack_in_psram;
 
 /* ★ P2-2：HTTP 响应累积缓冲 8 KB，从 .bss（内部 RAM）挪到 PSRAM。
  *
@@ -551,18 +582,35 @@ static void net_time_task(void *arg)
     setenv("TZ", NET_TIME_NTP_TZ, 1);
     tzset();
 
-    sntp_sync_once();
-    fetch_weather_once();
+    /* ★ 2026-12-09：任务改为"早建、等通知"。
+     *   内部 RAM 只剩最后几 KB 连续块，6 KB 的 net_time 栈和 8 KB 的 miniapp
+     *   栈如果等 GOT_IP 再建，谁后建谁失败（实测 net_time not running → 时间/天气全废）。
+     *   现在 main 在开机早期就把本任务建好，这里先睡到 WiFi 拿到 IP 的通知，
+     *   再做 SNTP/天气；GOT_IP 时 net_time_service_start() 会 xTaskNotifyGive 唤醒。 */
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    ESP_LOGI(TAG, "woke by GOT_IP notify");
 
     for (;;) {
-        /* 定时等待：被 net_time_service_start() 的通知提前唤醒则立即重试 */
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(QWEATHER_REFRESH_SEC * 1000)) > 0) {
-            ESP_LOGI(TAG, "refresh requested by notify");
+        if (net_time_link_up()) {
+            if (!s_time_valid) {
+                sntp_sync_once();
+                ESP_LOGI(TAG, "sntp stage done (valid=%d), start weather", (int)s_time_valid);
+            }
+            fetch_weather_once();
+            ESP_LOGI(TAG, "weather pass done (time_valid=%d, ready=%d, day_count=%d, now=%dC %s)",
+                     (int)s_time_valid, (int)s_weather.ready,
+                     (int)s_weather.day_count, (int)s_weather.now_temp, s_weather.now_text);
+            /* 定时等待：被 net_time_service_start() 的通知提前唤醒则立即重试 */
+            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(QWEATHER_REFRESH_SEC * 1000)) > 0) {
+                ESP_LOGI(TAG, "refresh requested by notify");
+            }
+        } else {
+            /* 链路没就绪就不碰 SNTP/TLS（正是之前硬看门狗复位的触发点），15 s 后再看 */
+            ESP_LOGW(TAG, "link down, skip sntp/weather, retry in 15 s");
+            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15000)) > 0) {
+                ESP_LOGI(TAG, "refresh requested by notify (while link down)");
+            }
         }
-        if (!s_time_valid) {
-            sntp_sync_once();
-        }
-        fetch_weather_once();
     }
 }
 
@@ -572,6 +620,7 @@ void net_time_service_start(void)
 {
     if (s_task) {
         /* 已在运行：给个通知让它立刻刷新一轮（重新联网场景） */
+        s_ip_seen = true;
         xTaskNotifyGive(s_task);
         ESP_LOGI(TAG, "already running, refresh notified");
         return;
@@ -600,16 +649,67 @@ void net_time_service_start(void)
         }
     }
 
-    if (xTaskCreatePinnedToCore(net_time_task, "net_time", NET_TIME_TASK_STACK,
-                                NULL, NET_TIME_TASK_PRIO, &s_task,
-                                NET_TIME_TASK_CORE) != pdPASS) {
-        ESP_LOGE(TAG, "task create failed");
-        s_task = NULL;
+    /* ★ 静态创建 + PSRAM 栈（理由见 s_task_tcb 声明处）：
+     *   动态 xTaskCreate 只能从内部 RAM 拿栈；这里自己先把栈缓冲挑地方分配好，
+     *   再交给 xTaskCreateStaticPinnedToCore —— 内部 RAM 一分不占（除 TCB 几十字节）。 */
+    if (s_task_stack == NULL) {
+        s_task_stack = (StackType_t *)heap_caps_aligned_alloc(16, NET_TIME_TASK_STACK,
+                                                             MALLOC_CAP_SPIRAM);
+        s_task_stack_in_psram = (s_task_stack != NULL);
+        if (s_task_stack == NULL) {
+            s_task_stack = (StackType_t *)heap_caps_aligned_alloc(16, NET_TIME_TASK_STACK,
+                                                                 MALLOC_CAP_INTERNAL);
+            ESP_LOGW(TAG, "PSRAM stack failed, fallback to INTERNAL (%d B)", NET_TIME_TASK_STACK);
+        }
+    }
+    if (s_task_stack == NULL) {
+        ESP_LOGE(TAG, "task stack alloc failed (PSRAM and INTERNAL both), service NOT started");
         return;
+    }
+
+    memset(s_task_stack, 0, NET_TIME_TASK_STACK);
+    s_task = xTaskCreateStaticPinnedToCore(net_time_task, "net_time",
+                                           NET_TIME_TASK_STACK / sizeof(StackType_t),
+                                           NULL, NET_TIME_TASK_PRIO,
+                                           s_task_stack, &s_task_tcb,
+                                           NET_TIME_TASK_CORE);
+    if (s_task == NULL) {
+        ESP_LOGE(TAG, "task create failed");
+        return;
+    }
+    ESP_LOGI(TAG, "task created: stack=%d B in %s", NET_TIME_TASK_STACK,
+             s_task_stack_in_psram ? "PSRAM" : "INTERNAL");
+
+    /* ★★ 2026-12-09 关键：**建完不许立刻唤醒**。
+     *   之前在这里无条件 xTaskNotifyGive()，任务当场去跑 SNTP/天气 TLS ——
+     *   可那时 Wi-Fi 还没 GOT_IP、netif 未就绪，实机立刻
+     *   `HP_SYS_HP_WDT1_RESET`（日志：sntp synced 之后直接硬看门狗复位，之后
+     *   每次开机都在同一行崩、进不了 UI）。只有"本函数是在已经拿到 IP 之后才
+     *   被调的"（s_ip_seen）才需要补一次通知，补的是"早建成功、却没有后续
+     *   GOT_IP 通知"的那种竞态。 */
+    if (s_ip_seen) {
+        /* 只有"本函数是在 GOT_IP 之后被调"（s_ip_seen 已被 on_got_ip 置位）才补通知；
+         * 开机早期那次调用链路还没起来，任务继续睡 —— 不许在这里自己判断链路，
+         * 因为 esp_netif 那时可能还没初始化（实测会直接 panic）。 */
+        xTaskNotifyGive(s_task);
     }
 
     ESP_LOGI(TAG, "net_time service started, ntp=%s loc=%s",
              NET_TIME_NTP_SERVER, QWEATHER_LOC_ID);
+}
+
+void net_time_service_on_got_ip(void)
+{
+    /* ★ 唯一"确实已联网"的入口：只有 Wi-Fi 事件里的 GOT_IP 会调到这里。
+     *   顺序：先置位再 start()，这样即使任务此前没建起来，start() 内部也会
+     *   在创建成功后补一次通知（不会再出现"任务睡死、时间停在 1970"）。 */
+    s_ip_seen = true;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+        ESP_LOGI(TAG, "GOT_IP: refresh notified");
+    } else {
+        net_time_service_start();
+    }
 }
 
 bool net_time_service_time_valid(void)
