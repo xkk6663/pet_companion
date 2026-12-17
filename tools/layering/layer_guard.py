@@ -13,6 +13,10 @@
   G4 UI_IN_MIDDLE   middleware 出现 ui/ 头或 lvgl.h（中间层认识 UI）
   G5 GLOBAL_VAR_HDR 公共头里的 extern 可变全局变量（跨模块共享状态）
   G6 CYCLE           middleware 子目录 / 顶层目录之间的 include 环
+  G7 COMP_REVERSE    独立组件反向 include main/
+  G8 UI_HW_DIRECT    ui/ 直接创建任务或调用 I2C/I2S/GPIO/LCD 寄存器级硬件 API
+  G9 BSP_OUTSIDE     platform 之外直接 include bsp/*（板级初始化必须收口到 L0）
+  G10 UNMAPPED       main/ 下源码未登记到 PATH_MAP / FILE_MAP（绕过护栏的新目录）
 
 用法：
     python tools/layering/layer_guard.py --root . --format text
@@ -55,6 +59,7 @@ PATH_MAP = [
     ("main/middleware/audio", "services"),
     ("main/middleware/net", "services"),
     ("main/middleware/face_db", "services"),    # 人脸库 = 存储层
+    ("main/middleware/miniapp", "services"),    # 小应用运行时：Lua VM / 包管理 / 官方 display 后端
     ("main/middleware/ai", "business"),
     ("main/ui", "ui"),
     ("main/app", "app"),
@@ -96,6 +101,9 @@ FILE_MAP = {
     "main/middleware/ai/ai_speaker": "business",
     "main/middleware/ai/ai_device": "business",
     "main/middleware/ai/ai_action_endpoints": "business",
+    # 纯头文件 / 调试组合层例外
+    "main/middleware/mem_diag": "pure",          # 纯内存诊断宏，无硬件或业务依赖
+    "main/platform/port_shell": "app",           # UART 调试命令壳 = 顶部组合层（与 app 同级）
 }
 
 # 自研可复用组件（只扫 components/mcu_*，vendor 组件仍排除）。
@@ -107,6 +115,7 @@ COMPONENT_MAP = {
     "components/mcu_rgb565_bmp": "pure",
     "components/mcu_ringbuf": "pure",
     "components/mcu_static_pool": "drivers",
+    "components/esp_painter": "pure",             # 官方字体/图形绘制组件：无业务/硬件初始化依赖
 }
 
 # 允许出现在 .h 里的平台基础头（只报"板级/硬件类型"泄漏）
@@ -123,6 +132,14 @@ HARDWARE_INCLUDE = re.compile(
 
 GENERIC_INCLUDE = re.compile(r'#\s*include\s*[<"]([^">]+)[">]')
 EXTERN_VAR = re.compile(r'\s*extern\s+[^();]*?[A-Za-z_][A-Za-z0-9_]*\s*(\[[^\]]*\])?\s*;')
+BSP_INCLUDE = re.compile(r'#\s*include\s*[<"]bsp/[^">]+[">]')
+
+# G8：UI 层禁止直接创建任务或调用硬件寄存器级 API（必须走 service / port_display）。
+# 仅匹配“函数调用”形态，注释由外层 // / * 过滤；UI 内联文本里的提及不误报。
+UI_HW_DIRECT = re.compile(
+    r'\b(?:xTaskCreate(?:PinnedToCore|Static)?|vTaskDelayUntil|'
+    r'i2c_[a-z0-9_]+|i2s_[a-z0-9_]+|gpio_[a-z0-9_]+|ledc_[a-z0-9_]+|adc_[a-z0-9_]+|'
+    r'esp_lcd_[a-z0-9_]+|REG_(?:READ|WRITE)[A-Z0-9_]*)\s*\(')
 
 
 @dataclass
@@ -176,13 +193,15 @@ def iter_files(root: Path):
         for f in fn:
             if f.endswith(SRC_EXT):
                 yield Path(dp) / f
-    # components 整体被排除，避免扫 vendor；只单独纳入自研 mcu_* 组件。
-    comp = root / "components"
-    if comp.is_dir():
-        for p in comp.glob("mcu_*/**/*"):
+    # components 整体被排除，避免扫 vendor；只纳入 COMPONENT_MAP 显式登记的组件。
+    for prefix in COMPONENT_MAP:
+        cdir = root / prefix
+        if not cdir.is_dir():
+            continue
+        for p in cdir.glob("**/*"):
             if p.is_file() and p.suffix in SRC_EXT:
                 # 跳过组件自带 host 测试桩（test/stubs/esp_log.h 等同名头会污染 include 解析）
-                if any(part in ("test", "tests") for part in p.relative_to(comp).parts):
+                if any(part in ("test", "tests") for part in p.relative_to(cdir).parts):
                     continue
                 yield p
 
@@ -215,6 +234,12 @@ def main(argv=None) -> int:
     def add(rule, sev, lay, rel, ln, code, msg):
         findings.append(Finding(rule, sev, lay, rel, ln, code.strip()[:160], msg,
                                 fp(rule, rel, code)))
+
+    # G10：main/ 是新分层模型的主战场，目录/文件未登记 = 自动绕过所有规则，必须显式拦下。
+    for rel in sorted(files):
+        if rel.startswith("main/") and layers[rel][0] == "other":
+            add("G10", "high", "other", rel, 1, rel,
+                "源码未登记到分层映射（PATH_MAP/FILE_MAP），新增目录/文件必须先声明层级")
 
     for rel, p in files.items():
         lay, mod = layers[rel]
@@ -252,7 +277,7 @@ def main(argv=None) -> int:
                 if tgt and tgt != rel:
                     tlay, tmod = layers[tgt]
                     edge.setdefault((rel, tgt), None)
-                    if rel.startswith("components/mcu_") and any(
+                    if rel.startswith("components/") and any(
                         inc.startswith(p) for p in ("main/", "platform/", "middleware/", "ui/", "app/")
                     ):
                         add("G7", "high", lay, rel, ln, line,
@@ -266,6 +291,14 @@ def main(argv=None) -> int:
                 if lay == "ui" and HARDWARE_INCLUDE.search(line):
                     add("G2", "high", lay, rel, ln, line,
                         "UI 层直接 include 板级/硬件头，换屏/换板要改 UI")
+                # G8 ui 直接调硬件/RTOS 创建（必须走 service/port）
+                if lay == "ui" and UI_HW_DIRECT.search(line):
+                    add("G8", "high", lay, rel, ln, line,
+                        "UI 层直接调用硬件/任务创建 API，必须经 service 或 platform port")
+                # G9 BSP 只允许出现在 L0 platform（驱动也要经 platform 提供的板级端口）
+                if lay in ("drivers", "services", "business", "app") and BSP_INCLUDE.search(line):
+                    add("G9", "high", lay, rel, ln, line,
+                        "platform 之外直接 include bsp/*，板级初始化应收口到 L0")
                 # G4 中间层认识 UI
                 if lay in ("drivers", "services", "business", "platform"):
                     if inc.startswith("ui/") or base == "lvgl.h":

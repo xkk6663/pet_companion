@@ -221,10 +221,10 @@ def d_two_axis_layers():
     b += [A2(830, 402, 830, 424, color='#94a3b8'), T(844, 418, '依赖只许向下（L4 → L0）', 11, MUT)]
 
     b += [R(48, 448, 944, 96, '#fff7ed', '#fdba74', rx=10),
-          T(64, 472, '两条铁律（写进 CI 的 G1~G6，见 01_工程分层架构.md）', 12.5, '#9a3412', bold=True),
+          T(64, 472, '三条铁律（写进 CI 的 G1~G10，见 01_工程分层架构.md）', 12.5, '#9a3412', bold=True),
           T(64, 496, '① 中间层不许 #include "lvgl.h"；UI 不许直接 include bsp/esp-bsp.h、esp_lcd_*、driver/gpio.h（几何量走 platform/board_map.h）。', 11.5, '#7c2d12'),
           T(64, 518, '② 反向依赖一律改注册表（固定槽、禁 malloc）/ 回调表（xxx_ops_t）/ 队列与事件位 —— 不许直接 include 上层头。', 11.5, '#7c2d12'),
-          T(64, 538, '现在：55 处跨层违规 → 27 条存量基线（14 文件），UI 侧 BSP 依赖已清零，新增违规 CI 直接失败。', 11, MUT)]
+          T(64, 538, '现在：55 处跨层违规 → 32 条存量基线（17 文件）；web_server / port_shell / miniapp_runtime 已改经 port_ui 桥访问 UI，新增违规 CI 直接失败。', 11, MUT)]
     b.append(T(48, 580, '横向四层的意义：改 UI 不必动 middleware，改驱动不必动 ai；纵向五层的意义：任何一次对话失败都能定位到「传输/解码/执行/会话/表达」中的一级。', 11, MUT))
     return svg('two-axis-layers.svg', W, H, ''.join(b), '两条切分线：纵向端云五层，横向设备四层',
                '看懂这张图，就看懂了这个工程为什么这么分层')
@@ -436,11 +436,11 @@ def d_layering_model():
          T(158, 103, 'app（组合根） main.c —— 只做「按顺序 init + 接线」，不写业务判断', 11.5, '#334155')]
     b.append(ARROW([(480, 118), (480, 136)], color='#94a3b8', w=1.2, dash='4 3', head=6))
 
-    layers = [('L4', 'ui', '唯一调用 LVGL 的层；几何量必须来自 board_map.h', UI, 'ui/*.c · port_display_lock / unlock'),
+    layers = [('L4', 'ui', '唯一调用 LVGL 的层；几何量必须来自 board_map.h', UI, 'ui/*.c · ui_bridge.c（实现 port_ui_*）'),
               ('L3', 'business', 'ai_action + 6 个业务模块；camera_service / wallpaper / mic_monitor', EXEC, 'HTTP 动作经 web_action 注册表进来'),
-              ('L2', 'services', 'ws_client / event_bus / xiaozhi_service / web_server / fs_service', NETC, '跨模块让路走 flash_guard 回调表'),
+              ('L2', 'services', 'ws_client / event_bus / xiaozhi_service / web_server / fs_service', NETC, '跨层走 port_ui 桥 / flash_guard 回调表'),
               ('L1', 'drivers', 'periph / audio / media / camera(ov3660) —— 直接拨硬件', EDGE, 'esp_video · codec · SD · LED'),
-              ('L0', 'platform', 'board_map.h + port_display / port_storage / port_time / port_bus', TRANS, '全工程唯一碰 bsp/esp-bsp.h 的层')]
+              ('L0', 'platform', 'board_map.h + port_display / port_storage / port_time / port_bus / port_ui.h', TRANS, '全工程唯一碰 bsp/esp-bsp.h 的层')]
     y = 138
     for tag, name, desc, c, right in layers:
         b += [R(140, y, 680, 66, c[0], c[1], rx=10),
@@ -457,15 +457,90 @@ def d_layering_model():
     b.append(T(852, 132, '反向通道', 10.5, '#92400e', bold=True, anchor='middle'))
 
     b.append(R(48, 536, 892, 56, OK[0], OK[1], rx=8))
-    b.append(T(64, 558, '橙色虚线 = 反向通道：注册表 / 回调 / 事件（不许 include 上层头）；蓝色 = 唯一合法的向下依赖。', 11, '#166534'))
-    b.append(T(64, 578, '落地证据：python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json → 存量 27 条 / 新增 0，CI 强制。', 11, '#166534'))
+    b.append(T(64, 558, '橙色虚线 = 反向通道：注册表 / 回调 / 事件 / port_ui 桥（低层只声明接口，实现在 UI）；蓝色 = 唯一合法的向下依赖。', 11, '#166534'))
+    b.append(T(64, 578, '落地证据：python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json → 存量 32 条 / 新增 0，CI 强制。', 11, '#166534'))
     return svg('layering-model.svg', W, H, ''.join(b), 'L0~L4 五层模型与唯一合法依赖方向',
                '文档写什么，tools/layering/layer_guard.py 就查什么')
 
 
+# ============================================================ 11 UI 依赖倒置桥
+def d_layering_bridge():
+    W, H = 1020, 790
+    b = []
+
+    # ── 修复前：低层直接 include ui/* ───────────────────────────────
+    b.append(R(48, 78, 924, 228, EXEC[0], EXEC[1], rx=10, dash='5 4'))
+    b.append(T(64, 102, '修复前 · 14 条 UI 直连违规（CI 失败，连同误报/attach 共 24 条新增）', 13, EXEC[2], bold=True))
+    b.append(BOX(64, 116, 300, 90, 'L2 net/web_server.c',
+                 ['#include "ui/page_miniapp.h"',
+                  '#include "ui/tab_video.h" · "ui/page_main.h"',
+                  '#include "ui/overlay_manager.h"'],
+                 NETC, fs=12, lfs=10.5, pad=10))
+    b.append(BOX(64, 214, 300, 68, 'L0 platform/port_shell.c',
+                 ['#include "ui/page_manager.h" · "ui/page_main.h"',
+                  '#include "ui/page_miniapp.h"'],
+                 TRANS, fs=12, lfs=10.5, pad=10))
+    b.append(A2(370, 180, 628, 180, color='#dc2626', w=1.8, dash='6 4'))
+    b.append(LCHIP(499, 162, 'G1 反向依赖 ✗', '#dc2626', fs=10.5))
+    b.append(LCHIP(499, 200, 'G4 中间层吃 UI ✗', '#dc2626', fs=10.5))
+    b.append(BOX(638, 126, 316, 120, 'L4 ui/*  LVGL 页面',
+                 ['page_miniapp · page_main', 'tab_video · overlay_manager', 'page_manager（PageManager_*）'],
+                 UI, fs=12, lfs=11))
+    b.append(T(64, 296, 'platform / middleware 直接认识 UI 头 ⇒ 换界面要动中间层，且编译依赖倒挂', 10.5, '#991b1b'))
+
+    # ── 修复后：port_ui.h + ui_bridge.c ────────────────────────────
+    b.append(R(48, 316, 924, 268, OK[0], OK[1], rx=10))
+    b.append(T(64, 340, '修复后 · 依赖倒置：低层只认接口，实现在 UI 层', 13, OK[2], bold=True))
+    b.append(BOX(64, 356, 228, 96, '调用方（低层）',
+                 ['L2 net/web_server.c', 'L0 platform/port_shell.c', '#include "platform/port_ui.h"'],
+                 NETC, fs=12, lfs=11, pad=10))
+    b.append(BOX(336, 356, 270, 96, 'L0 platform/port_ui.h',
+                 ['只声明 port_ui_* 接口：', '· 小应用按键 / 切页 / 相机让出', '· 浮层开关 / 返回上页 / 帧率查询'],
+                 TRANS, fs=12, lfs=10.5, pad=10))
+    b.append(BOX(650, 356, 300, 96, 'L4 ui/ui_bridge.c',
+                 ['实现 port_ui_*：', '转调 page_miniapp_* / page_main_* /', 'ui_camera_yield / overlay_* / PageManager'],
+                 UI, fs=12, lfs=10.5, pad=10))
+    b.append(A2(292, 404, 334, 404, color='#059669', w=1.8))
+    b.append(LCHIP(313, 384, '调用', '#059669', fs=10))
+    b.append(A2(606, 404, 648, 404, color='#059669', w=1.8))
+    b.append(LCHIP(621, 384, '实现绑定', '#059669', fs=9.5))
+    b.append(A2(800, 452, 800, 502, color='#059669', w=1.8))
+    b.append(T(812, 482, '转调 LVGL 页面（显示锁由 UI 层内部拿）', 10.5, '#166534'))
+    b.append(BOX(64, 504, 886, 64, 'L4 ui/*  LVGL 页面（page_miniapp · page_main · tab_video · overlay_manager · page_manager）',
+                 ['L4 → L0/L2 是向下依赖（合法）；ui_bridge.c 只做一次薄转发，不复制任何业务判断'], UI, fs=11.5, lfs=11, pad=10))
+
+    # ── 护栏修正与结果 ─────────────────────────────────────────────
+    b.append(R(48, 602, 452, 140, NETC[0], NETC[1], rx=10))
+    b.append(T(64, 626, '护栏修正（layer_guard.py）', 12.5, NETC[2], bold=True))
+    lines = [
+        '· 跳过 components/mcu_*/test(s)/ 测试桩，避免同名',
+        '  esp_log.h / FreeRTOS.h 污染 include 解析（消 9 条误报）',
+        '· 映射 miniapp / mem_diag / esp_painter；新增 G8/G9/G10',
+        '· 编译期不生效的依赖才用 // layer-guard:ignore <理由>',
+    ]
+    yy = 648
+    for ln in lines:
+        b.append(T(64, yy, ln, 10.5, '#334155'))
+        yy += 19
+    b.append(R(520, 602, 452, 140, GREY[0], GREY[1], rx=10))
+    b.append(T(536, 626, '护栏结果', 12.5, '#334155', bold=True))
+    stats = [('51 → 32', '扫描总量（补齐 miniapp / BSP 门禁盲区后）', '#1e40af'),
+             ('32 / 0', '基线存量（17 文件 / 31 high / 1 medium） / 新增', '#166534'),
+             ('✓', 'CI：G1~G10 护栏 + 脱机单测 86 passed', '#166534')]
+    yy = 640
+    for big, desc, col in stats:
+        b.append(T(536, yy + 16, big, 15, col, bold=True))
+        b.append(T(624, yy + 15, desc, 10.5, '#334155'))
+        yy += 32
+    b.append(T(48, 770, '口径：文档写什么，layer_guard.py 就查什么；新版分层规则与接口见 docs/工程规范/01_工程分层架构.md。', 10.5, MUT))
+    return svg('layering-bridge.svg', W, H, ''.join(b), 'UI 依赖倒置桥：低层不再直接 include ui/*',
+               'platform/port_ui.h（声明）+ ui/ui_bridge.c（实现）· 2026-12-17 CI 收尾')
+
+
 def main():
     fns = [d_system_overview, d_gateway_topology, d_two_axis_layers, d_device_chain, d_cloud_stack,
-           d_voice_sequence, d_dual_dispatch, d_caps_flow, d_media_pipeline, d_layering_model]
+           d_voice_sequence, d_dual_dispatch, d_caps_flow, d_media_pipeline, d_layering_model,
+           d_layering_bridge]
     for fn in fns:
         p = fn()
         print(p, os.path.getsize(os.path.join(OUT, p)))

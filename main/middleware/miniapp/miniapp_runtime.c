@@ -32,8 +32,7 @@
 #include "miniapp_screen.h"
 #include "miniapp_store.h"
 #include "mi_modules.h"
-#include "page_manager.h"
-#include "ui/page_miniapp.h"
+#include "platform/port_ui.h"
 
 #include "lauxlib.h"
 #include "lua.h"
@@ -986,9 +985,8 @@ static const char *vm_build_ex(const mi_req_t *r, const uint8_t *src, int len,
      *   下面的 lua_pcall 会一直跑到应用退出才返回。若等到 pcall 之后再开
      *   Page_Miniapp，页面永远起不来，屏幕就一直停在 APPS 列表（用户说的
      *   “双击进去卡死”）。所以必须在 pcall 之前把页和当前 id 准备好。 */
-    if (PageManager_GetCurrent() != &Page_Miniapp) {
+    if (port_ui_miniapp_open()) {
         ESP_LOGI(TAG, "open miniapp page for %s (pre-run)", r->id);
-        PageManager_Load(&Page_Miniapp);
     }
     snprintf(s_cur_id, sizeof(s_cur_id), "%s", r->id);
     snprintf(s_cur_ver, sizeof(s_cur_ver), "%s", r->version);
@@ -1063,10 +1061,8 @@ static const char *vm_build_ex(const mi_req_t *r, const uint8_t *src, int len,
             return NULL;
         }
 
-        /* 先把页开出来，Lua 循环里的 present 才有地方落 */
-        if (PageManager_GetCurrent() != &Page_Miniapp) {
-            PageManager_Load(&Page_Miniapp);
-        }
+        /* 先把页开出来，Lua 循环里的 present 才有地方落（经 UI 桥，middleware 不直连 page_manager） */
+        port_ui_miniapp_open();
         snprintf(s_cur_id, sizeof(s_cur_id), "%s", r->id);
         snprintf(s_cur_ver, sizeof(s_cur_ver), "%s", r->version);
         snprintf(s_cur_name, sizeof(s_cur_name), "%s", r->name);
@@ -1176,16 +1172,13 @@ static bool after_build_show(const mi_req_t *r, const char *entry, int size, boo
     ESP_LOGI(TAG, "%s %s (%s) lua_bytes=%u", pkg ? "installed(pkg)" : "installed",
              r->id, r->name, (unsigned)s_lua_bytes);
 
-    if (PageManager_GetCurrent() != &Page_Miniapp) {
+    if (port_ui_miniapp_open()) {
         ESP_LOGI(TAG, "open miniapp page for %s", r->id);
-        PageManager_Load(&Page_Miniapp);
     }
 
     if (!mi_wait_first_draw(MI_FIRST_DRAW_MS)) {
         ESP_LOGE(TAG, "page drew no frame in %d ms", MI_FIRST_DRAW_MS);
-        if (PageManager_GetCurrent() == &Page_Miniapp) {
-            PageManager_Back();      /* 撤掉画不出东西的空页 */
-        }
+        port_ui_miniapp_close_if_open();      /* 撤掉画不出东西的空页 */
         snprintf(s_verdict, sizeof(s_verdict),
                  "{\"ok\":false,\"reason\":\"no_frame\",\"app\":\"%s\"}", r->id);
         return false;

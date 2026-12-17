@@ -19,7 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-#include "ui_binfont.h"
+#include "platform/port_ui.h"
 
 LV_FONT_DECLARE(lv_font_cn_20);
 
@@ -119,7 +119,7 @@ static const lv_font_t *font_auto(const char *s)
 {
     for (const char *p = s; *p; p++) {
         if ((uint8_t)*p >= 0x80) {
-            lv_font_t *f = ui_binfont_get();
+            lv_font_t *f = (lv_font_t *)port_ui_binfont_get();
             return f != NULL ? f : &lv_font_cn_20;
         }
     }

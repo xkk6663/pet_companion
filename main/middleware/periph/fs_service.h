@@ -27,9 +27,10 @@ typedef enum {
     APP_FILE_TYPE_WAV,
 } app_file_type_t;
 
-/* JPEG 解码输出缓冲（按 LCD 全屏大小分配） */
-extern uint8_t *file_buffer;
-extern size_t file_buffer_size;
+/* JPEG 解码输出缓冲（按 LCD 全屏大小分配）。
+ * 通过访问器暴露，避免公共头 extern 可变全局（层间状态只能经接口访问）。 */
+uint8_t *fs_service_file_buffer(void);
+size_t fs_service_file_buffer_size(void);
 
 app_file_type_t get_file_type(const char *filepath);
 

@@ -202,27 +202,44 @@
 
 ### 3.6 工程结构：L0~L4 五层与分层护栏
 
-`main/` 不是"按功能分的一排文件夹"，依赖是有方向的：**只许向内，不许反向**。
+`main/` 不是"按功能分的一排文件夹"，依赖是有方向的：**只许向下，不许反向**。
+
+![L0~L4 五层模型：只许向下依赖，反向只走注册表/回调/UI 桥](docs/assets/svg/layering-model.svg)
 
 | 层 | 目录 | 允许依赖 | 现状 |
 |---|---|---|---|
-| L0 平台 | `platform/` | ESP-IDF / BSP / 驱动 | 唯一碰 `bsp/esp-bsp.h` 的地方：`board_map.h` 收屏几何与引脚，`port_display / port_storage / port_time / port_bus` 只做转发 |
+| L0 平台 | `platform/` | ESP-IDF / BSP / 驱动 | 唯一碰 `bsp/esp-bsp.h` 的地方：`board_map.h` 收屏几何与引脚，`port_display / port_storage / port_time / port_bus` 只做转发；`port_ui.h` 只声明跨层 UI 接口（实现放 L4） |
 | L1 驱动 | `periph/ · camera/ · audio/ · media/ · net/ · bluetooth/` | L0 | 相机起停、按键、SD 卡、codec 这些"直接拨硬件"的部分 |
-| L2 服务 | 同目录里的 `*_service` | L0~L1 | 持有句柄，对外只暴露语义 API（是谁在调用一概不问） |
+| L2 服务 | 同目录里的 `*_service` | L0~L1 + `port_ui.h` | 持有句柄，对外只暴露语义 API（是谁在调用一概不问）；`web_server` 经 `port_ui_*` 访问 UI，不再直连 `ui/*` |
 | L3 业务 | `ai/` | L0~L2 | 端云链路 + 6 个工具模块；`net/web_server` 不再直调业务，改走 `web_action` 注册表 |
-| L4 表达 | `ui/` | 全栈（只读） | 唯一调用 LVGL 的层；BSP 依赖已清零（15 个文件 → 0） |
+| L4 表达 | `ui/` | 全栈（只读） | 唯一调用 LVGL 的层；BSP 依赖已清零（15 个文件 → 0）；`ui_bridge.c` 实现 `port_ui_*` 并转发给各页面 |
 
-护栏脚本按"谁 include 谁"判层，6 条规则：**G1** 反向依赖、**G2** UI 直接 include BSP / `esp_lcd_*` / `driver/gpio.h`、**G3** 公共头暴露板级硬件类型、**G4** 中间层 include `lvgl.h`、**G5** 公共头里的 `extern` 可变全局、**G6** 模块环。
+**平台 UI 依赖倒置桥（2026-12-17 收尾）**
+
+![UI 依赖倒置桥：低层只 include platform/port_ui.h，实现在 ui/ui_bridge.c](docs/assets/svg/layering-bridge.svg)
+
+- 调用方：`middleware/net/web_server.c`（L2）与 `platform/port_shell.c`（L0）只 `#include "platform/port_ui.h"`，
+  经 `port_ui_miniapp_key_inject / port_ui_request_tab / port_ui_camera_yield / port_ui_pet_overlay_async / port_ui_back` 访问界面；
+- 实现方：`ui/ui_bridge.c`（L4）转调 `page_miniapp_*` / `page_main_*` / `ui_camera_yield` / `overlay_*` / `PageManager_*`，
+  LVGL 锁仍由 UI 层内部获取；
+- 依赖方向：L2/L0 → L0 接口头（向下/同层）、L4 实现 → 下层头（向下），原先的 14 条 G1/G4 新增违规清零。
+
+护栏全部由脚本强制（`tools/layering/layer_guard.py`，CI 跑 `--fail-on high`），共 10 条规则：
+**G1** 反向依赖、**G2** UI 直接 include BSP / `esp_lcd_*` / `driver/gpio.h`、**G3** 公共头暴露板级硬件类型、**G4** 中间层 include `lvgl.h` / `ui/*`、**G5** 公共头里的 `extern` 可变全局、**G6** 模块环、**G7** 独立组件反向 include `main/`、**G8** UI 直接创建任务或调用 I2C/I2S/GPIO/LCD 硬件 API、**G9** `platform` 之外 include `bsp/*`、**G10** `main/` 下源码未登记分层映射（新增目录自动拦下，防止绕过护栏）。扫描范围按 `COMPONENT_MAP` 纳入 `components/mcu_*` 与 `components/esp_painter`，跳过 `test(s)/` 测试桩，避免同名 `esp_log.h` / `FreeRTOS.h` 污染解析。
 
 ```powershell
-python tools/layering/layer_guard.py                                        # 盘点：28 处存量全部列出
+python tools/layering/layer_guard.py                                        # 盘点：32 处存量全部列出
 python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json  # 只报新增（CI 用）
 ```
 
 > 2026-11-20 解耦之前实测 **55 处跨层违规**（52 high / 3 medium）。本轮把 UI 的 15 处 BSP 依赖、`web_server` 的 5 处业务直调、打卡水印的 `lv_canvas` 上屏全部切开，
 > 降到 **27 处存量**并登记成基线，**新增 0**，CI 已挂这条 step。2026-12-17 收尾把 `web_server` / `port_shell`
-> 的 UI 直连改为经 `platform/port_ui.h`（UI 桥 `ui/ui_bridge.c`）调用，并修正 `layer_guard` 误扫组件测试桩；
-> 存量登记为 **28 条 / 14 文件**（新增仅 `xiaozhi_service` 的 S12 小应用工具 attach 1 条）。剩下的按设备类抽驱动（合并 `drv_jpeg` 5→1、`drv_http` 7→1）再收口。
+> 的 UI 直连改为经 `platform/port_ui.h`（UI 桥 `ui/ui_bridge.c`）调用，并修正 `layer_guard` 误扫组件测试桩。
+> 随后加固门禁：补映射 `middleware/miniapp`（41 个文件此前绕过护栏）、`mem_diag.h`、`components/esp_painter`，
+> 新增 G8/G9/G10；被新门禁照出的 7 条历史债（4 条 BSP 直连 + 3 条 miniapp LVGL 遗留）登记进基线，
+> 同时清偿 `face_quality.h`（G1）与 `fs_service.h`（G5×2）3 条。
+> 当前基线 **32 条 / 17 文件 / 31 high / 1 medium**，**新增 0**。剩余优化空间集中在：`xiaozhi_service`/`event_bus`
+> 的业务头反向依赖（改注册表/回调）、`camera_service` 与 `web_server` 的跨层直调、以及 3 个 LVGL 遗留适配文件（S18 M5 退休）。
 > 单片可回滚的例外写法：`// layer-guard:ignore <理由>`。
 
 ### 3.7 小应用的渲染后端：从"图元回放"走向"官方光栅器"（2026-12-10）
@@ -523,9 +540,9 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 
 | 规模 | 数值 |
 |---|---|
-| 设备端代码 | **70,939 行 / 173 个 `.c`·`.h`·`.cpp`**（`main/` + `components/mcu_*`，不含 vendor；含 `ui/fonts` 生成的字体 C **20,228 行**；业务代码 50,251 行） |
+| 设备端代码 | **91,443 行 / 241 个 `.c`·`.h`·`.cpp`**（`main/` + `components/mcu_*`，不含 vendor；含 `ui/fonts` 生成的字体 C **23,348 行 / 6 文件**；业务代码 68,095 行 / 235 文件） |
 | 云端代码 | **约 6.2k 行 Python**（网关 2,071 + 3 个 AstrBot 插件 + 音源代理 + 记忆工具） |
-| 分层护栏 | 7 条规则（G1~G7），存量违规已登记基线，新增违规 CI 直接失败；`components/mcu_*` 按 class 纳入检查 |
+| 分层护栏 | 10 条规则（G1~G10），存量违规已登记基线，新增违规 CI 直接失败；按 `COMPONENT_MAP` 纳入 `mcu_*` 与 `esp_painter`，跳过测试桩 |
 
 ---
 
@@ -561,7 +578,7 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 | `cloud/gateway/ws_gateway.py` | 云端网关（FastAPI），唯一入口 / 能力中继 / 媒体归一化 |
 | `cloud/gateway/deploy_gateway.sh` | 网关服务器侧一键部署（`config.json` 已存在则不覆盖，防冲掉线上 key） |
 | `cloud/music_proxy/` | 点歌音源代理（Docker） |
-| `tools/layering/layer_guard.py` | 分层护栏：G1~G6 六条规则，`--baseline` 只报新增，`--update-baseline <path>` 刷新基线 |
+| `tools/layering/layer_guard.py` | 分层护栏：G1~G10 十条规则（未映射目录/UI 直调硬件/BSP 越界/组件反向 include 等，跳过组件 host 测试桩），`--baseline` 只报新增，`--update-baseline <path>` 刷新基线 |
 | `tools/serial_cmd.py` | 串口命令编排：`--total/--gate/--seq "秒:命令"`，可发 `help/mem/launch/tap/key/back/fps/reboot`，日志落 `serial_cmd.txt` |
 | `tools/shot_frame.py` + `tools/frame_to_png.py` | 局域网抓 RGB565 帧（`/api/display/frame`）并转 PNG，可 SHA 对比判断"画面是否真变了" |
 | `tools/build_now.ps1` / `tools/flash_now.ps1` | 只编译 / 只刷写，日志落 `build_now.log`、`flash_now.log` |

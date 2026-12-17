@@ -19,6 +19,16 @@ static const char *TAG = "FS_SVC";
 uint8_t *file_buffer = NULL;
 size_t file_buffer_size = 0;
 
+uint8_t *fs_service_file_buffer(void)
+{
+    return file_buffer;
+}
+
+size_t fs_service_file_buffer_size(void)
+{
+    return file_buffer_size;
+}
+
 /* ===== LittleFS 挂载（替代原 bsp_spiffs_mount） ===== */
 esp_err_t fs_service_mount(void)
 {

@@ -154,7 +154,7 @@ static bool decode_file_into(const char *path, uint8_t *out)
          *   而不是假设值 WP_W*WP_H*3。原写法在容量小于假设值时不会拦，
          *   解码器照样把整帧写进去 —— 那 384,000 B 的越界就是堆被写崩的根因。 */
         size_t need = (size_t)WP_W * WP_H * 3;
-        size_t cap  = file_buffer_size;
+        size_t cap  = fs_service_file_buffer_size();
         if (need > cap || (size_t)out_len > cap) {
             ESP_LOGE(TAG, "buffer too small: need=%u out_len=%d cap=%u (%s)",
                      (unsigned)need, out_len, (unsigned)cap, path);
@@ -460,18 +460,18 @@ static void buffers_fill_fallback(void)
 void wallpaper_service_init(void)
 {
     /* 依赖闸：file_buffer 必须已就位（fs_service_init 之后调用） */
-    if (!file_buffer) {
+    if (!fs_service_file_buffer()) {
         ESP_LOGE(TAG, "file_buffer not ready (call after fs_service_init)");
         return;
     }
-    s_buf[WP_BUF_0] = file_buffer;
+    s_buf[WP_BUF_0] = fs_service_file_buffer();
 
     /* work buffer：与 buffer[0] 同尺寸（w*h*3，见 file_buffer 语义）。
      * ★ 分配失败不致命：s_buf[1]=NULL → 轮换停用，静态壁纸照常（保守降级）。 */
-    s_buf[WP_BUF_1] = heap_caps_malloc(file_buffer_size, MALLOC_CAP_SPIRAM);
+    s_buf[WP_BUF_1] = heap_caps_malloc(fs_service_file_buffer_size(), MALLOC_CAP_SPIRAM);
     if (!s_buf[WP_BUF_1]) {
         MEM_WARN_DIAG(TAG, "wp work buffer alloc failed (degrade: rotation off)",
-                      file_buffer_size);
+                      fs_service_file_buffer_size());
     }
 
     buffers_fill_fallback();

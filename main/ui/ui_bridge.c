@@ -16,6 +16,7 @@
 #include "page_manager.h"
 #include "page_miniapp.h"
 #include "tab_video.h"
+#include "ui_binfont.h"
 
 void port_ui_miniapp_key_inject(int id, int evt)
 {
@@ -61,4 +62,25 @@ static void pet_close_async(void *arg)
 void port_ui_pet_overlay_async(bool open)
 {
     lv_async_call(open ? pet_open_async : pet_close_async, NULL);
+}
+
+bool port_ui_miniapp_open(void)
+{
+    if (PageManager_GetCurrent() == &Page_Miniapp) {
+        return false;
+    }
+    PageManager_Load(&Page_Miniapp);
+    return true;
+}
+
+void port_ui_miniapp_close_if_open(void)
+{
+    if (PageManager_GetCurrent() == &Page_Miniapp) {
+        PageManager_Back();
+    }
+}
+
+void *port_ui_binfont_get(void)
+{
+    return (void *)ui_binfont_get();
 }

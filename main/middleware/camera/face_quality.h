@@ -36,7 +36,7 @@
 
 #include <stdbool.h>
 
-#include "face_service.h"        /* vision_result_t */
+#include "vision_result.h"       /* vision_result_t（drivers 内部公共类型） */
 
 #ifdef __cplusplus
 extern "C" {

@@ -17,18 +17,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "esp_err.h"
+#include "vision_result.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define VISION_MAX_RESULTS 4
-
-typedef struct {
-    int   x, y, w, h;
-    float score;
-    char  label[12];               /* HAND：手势名（one/ok/like...）；其余为空串 */
-} vision_result_t;
 
 typedef enum {
     FACE_IDLE     = 0,

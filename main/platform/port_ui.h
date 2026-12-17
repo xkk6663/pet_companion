@@ -40,6 +40,15 @@ bool port_ui_camera_yield(void);
 /** 异步开关桌宠浮层（投递到 LVGL 线程）。 */
 void port_ui_pet_overlay_async(bool open);
 
+/** 确保当前页是小应用页（内部 PageManager_Load）；已在该页返回 false。 */
+bool port_ui_miniapp_open(void);
+
+/** 若当前是小应用页则返回上一页（空页回滚用）。 */
+void port_ui_miniapp_close_if_open(void);
+
+/** 取 UI 的中文字体句柄（opaque，调用方按 lv_font_t* 使用；未加载返回 NULL）。 */
+void *port_ui_binfont_get(void);
+
 #ifdef __cplusplus
 }
 #endif
