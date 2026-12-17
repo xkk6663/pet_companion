@@ -114,6 +114,7 @@ idf_component_register(SRCS
                         "middleware/media/record_video_service.c"
                         "middleware/media/wallpaper_service.c"
                         "ui/ui_manager/page_manager.c"
+                        "ui/ui_bridge.c"
                         "ui/overlay_manager.c"
                         "ui/ui_common.c"
                         "ui/punch_watermark_ui.c"

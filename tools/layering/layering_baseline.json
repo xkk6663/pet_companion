@@ -1,14 +1,14 @@
 {
   "root": "C:\\Users\\xiao1\\Desktop\\esp32\\pet_companion",
   "summary": {
-    "total": 27,
+    "total": 28,
     "by_severity": {
-      "high": 24,
+      "high": 25,
       "medium": 3,
       "low": 0
     },
     "by_rule": {
-      "G1": 18,
+      "G1": 19,
       "G3": 3,
       "G4": 3,
       "G5": 2,
@@ -128,6 +128,16 @@
       "fingerprint": "fe1c55504cc7f508"
     },
     {
+      "rule": "G1",
+      "severity": "high",
+      "layer": "services",
+      "path": "main/middleware/ai/xiaozhi_service.c",
+      "line": 60,
+      "snippet": "#include \"ai_miniapp.h\"",
+      "message": "反向依赖：services(ai) -> business(main/middleware/ai)，应改为回调/事件或注入",
+      "fingerprint": "2ba618b3d97a7827"
+    },
+    {
       "rule": "G3",
       "severity": "high",
       "layer": "services",
@@ -232,7 +242,7 @@
       "severity": "high",
       "layer": "services",
       "path": "main/middleware/net/web_server.c",
-      "line": 56,
+      "line": 57,
       "snippet": "#include \"middleware/media/wallpaper_service.h\"     /* ★ §75 补充 2：壁纸管理 */",
       "message": "反向依赖：services(main/middleware/net) -> business(media)，应改为回调/事件或注入",
       "fingerprint": "7633990a6131f15d"
@@ -242,7 +252,7 @@
       "severity": "high",
       "layer": "drivers",
       "path": "main/middleware/periph/button_service.c",
-      "line": 24,
+      "line": 25,
       "snippet": "#include \"mic_frontend.h\"",
       "message": "反向依赖：drivers(main/middleware/periph) -> services(main/middleware/audio)，应改为回调/事件或注入",
       "fingerprint": "57b7b7210fea29b6"

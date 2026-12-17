@@ -181,6 +181,9 @@ def iter_files(root: Path):
     if comp.is_dir():
         for p in comp.glob("mcu_*/**/*"):
             if p.is_file() and p.suffix in SRC_EXT:
+                # 跳过组件自带 host 测试桩（test/stubs/esp_log.h 等同名头会污染 include 解析）
+                if any(part in ("test", "tests") for part in p.relative_to(comp).parts):
+                    continue
                 yield p
 
 

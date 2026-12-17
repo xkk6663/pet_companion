@@ -62,15 +62,12 @@
 /* ★ S12 M2-2: /api/miniapp 系列自检端点 */
 #include "cJSON.h"
 #include "middleware/miniapp/miniapp_runtime.h"
-#include "ui/page_miniapp.h"
 #include "middleware/miniapp/miniapp_store.h"
 #include "middleware/miniapp/miniapp_catalog.h"
 #include "middleware/ai/xiaozhi_service.h"          /* ★ S9 §3.5：/api/media/play、状态 */
 #include "middleware/ai/ws_client.h"                /* ★ S9 §3.5：状态里的链路信息 */
-#include "ui/tab_video.h"                           /* ★ 远程监控：让出设备端相机（内部持 disp_lock） */
-#include "ui/page_main.h"                            /* /api/ui/tab：调试切页 */
 #include "platform/port_display.h"                   /* /api/ui/touch：手势注入 */
-#include "ui/overlay_manager.h"                      /* /api/ui/pet：调试开关桌宠面板 */
+#include "platform/port_ui.h"                        /* UI 桥：切页 / 小应用按键 / 相机让出 / 浮层 */
 
 static const char *TAG = "WEB";
 
@@ -1592,7 +1589,7 @@ static esp_err_t handler_stream_mjpg(httpd_req_t *req)
      *   ① 录像/拍照/打卡是跨帧事务，绝不抢；录像可由 /api/camera/release
      *      显式结束（用户确认后）；
      *   ② 设备端"闲置预览"（CAM 页 240x240、VIDEO 取景器）直接让出 ——
-     *      它是随时可重建的观察者，而且让出必须在 LVGL 锁内做（ui_camera_yield），
+     *      它是随时可重建的观察者，而且让出必须在 LVGL 锁内做（port_ui_camera_yield），
      *      否则 tab_camera 的刷新会读到已 unmap 的帧指针；
      *   ③ 云端识图等 MEDIA 会话要拒绝（几秒级，等它自己结束）。 */
     if (record_video_service_state() != VIDEO_REC_IDLE) {
@@ -1631,7 +1628,7 @@ static esp_err_t handler_stream_mjpg(httpd_req_t *req)
             return httpd_resp_send(req, "media session in progress",
                                    HTTPD_RESP_USE_STRLEN);
         }
-        if (!ui_camera_yield()) {
+        if (!port_ui_camera_yield()) {
             httpd_resp_set_status(req, "409 Conflict");
             httpd_resp_set_type(req, "text/plain; charset=utf-8");
             return httpd_resp_send(req, "device UI busy; retry", HTTPD_RESP_USE_STRLEN);
@@ -1874,7 +1871,7 @@ static esp_err_t handler_api_camera_stream(httpd_req_t *req)
  *  POST /api/camera/release —— 让设备端把相机交出来
  *
  *  ★ 能做的：
- *    - owner=PREVIEW（CAM 页预览 / VIDEO 取景）→ ui_camera_yield() 在 LVGL
+ *    - owner=PREVIEW（CAM 页预览 / VIDEO 取景）→ port_ui_camera_yield() 在 LVGL
  *      锁内停流并归还取景器 2.93 MB（网页开流时也会自动做这一步）；
  *    - 正在录像 → record_video_service_stop()（非阻塞；服务任务收尾、重扫
  *      idx1 要几秒）→ retry=1，前端轮询预检直到 IDLE 再开流。
@@ -1916,7 +1913,7 @@ static esp_err_t handler_api_camera_release(httpd_req_t *req)
     } else if (camera_service_is_running() &&
                camera_service_owner() == CAM_OWNER_MEDIA) {
         ok = false;  reason = "media session in progress";
-    } else if (!ui_camera_yield()) {
+    } else if (!port_ui_camera_yield()) {
         ok = false;  reason = "device UI busy; retry";
     } else {
         action = "released";
@@ -2104,8 +2101,9 @@ static esp_err_t handler_api_miniapp_key(httpd_req_t *req)
     }
     /* ★ 2026-12-11：必须走 page_miniapp_key_inject()，不能直接 miniapp_input_push()。
      *   后者绕过 page_miniapp 的 key_cb，把"MODE = 统一退出"这段拦截整段跳过 ——
-     *   表现就是局域网按 MODE 应用不退出（串口 key 命令早就踩过同一个坑）。 */
-    page_miniapp_key_inject(k, e);
+     *   表现就是局域网按 MODE 应用不退出（串口 key 命令早就踩过同一个坑）。
+     *   现经平台 UI 桥转发，避免 middleware 直接 include ui/。 */
+    port_ui_miniapp_key_inject(k, e);
     int keys = 0, touches = 0;
     miniapp_input_stats(&keys, &touches);
     char body[96];
@@ -2172,7 +2170,7 @@ static esp_err_t handler_api_ui_tab(httpd_req_t *req)
         httpd_resp_set_status(req, "400 Bad Request");
         return send_json(req, "{\"ok\":0,\"error\":\"bad_index\"}");
     }
-    page_main_request_tab(i);
+    port_ui_request_tab(i);
     return send_json(req, "{\"ok\":1}");
 }
 
@@ -2226,19 +2224,7 @@ static esp_err_t handler_api_ui_touch(httpd_req_t *req)
 }
 
 /* ★ 自检：开关桌宠面板（截图/远程调试用；等价按一下 SET）
- *   GET /api/ui/pet?open=1 或 open=0 —— 必须投到 LVGL 线程 */
-static void pet_open_async(void *arg)
-{
-    (void)arg;
-    overlay_open(OVERLAY_PET);
-}
-
-static void pet_close_async(void *arg)
-{
-    (void)arg;
-    overlay_close(OVERLAY_PET);
-}
-
+ *   GET /api/ui/pet?open=1 或 open=0 —— 必须投到 LVGL 线程（UI 桥内部做异步投递） */
 static esp_err_t handler_api_ui_pet(httpd_req_t *req)
 {
     log_req(req, "ui/pet");
@@ -2253,7 +2239,7 @@ static esp_err_t handler_api_ui_pet(httpd_req_t *req)
         httpd_resp_set_status(req, "400 Bad Request");
         return send_json(req, "{\"ok\":0,\"error\":\"open_required\"}");
     }
-    lv_async_call(open ? pet_open_async : pet_close_async, NULL);
+    port_ui_pet_overlay_async(open != 0);
     return send_json(req, "{\"ok\":1}");
 }
 

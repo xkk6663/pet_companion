@@ -14,7 +14,7 @@
  *  · 命令执行放在独立任务（4 KB 栈、Core0），绝不在 LVGL 线程里做；
  *  · launch 只调 miniapp_runtime_launch_async（本来就有队列语义），
  *    tap/key 只写运行时环形缓冲，都不碰 LVGL；
- *  · 唯一碰 LVGL 的是 back —— 走 PageManager，内部自己取显示锁。
+ *  · 唯一碰 LVGL 的是 back —— 走平台 UI 桥 port_ui_back()，内部经 PageManager 取显示锁。
  */
 
 #include "platform/port_shell.h"
@@ -30,9 +30,7 @@
 
 #include "middleware/miniapp/miniapp_runtime.h"
 #include "middleware/miniapp/miniapp_catalog.h"
-#include "ui/ui_manager/page_manager.h"
-#include "ui/page_main.h"
-#include "ui/page_miniapp.h"
+#include "platform/port_ui.h"
 #include "platform/port_display.h"
 
 #include <stdarg.h>
@@ -171,14 +169,13 @@ static void handle_line(char *line)
             reply("key <0..3> [evt]");
         } else {
             int e = se ? atoi(se) : 2;
-            page_miniapp_key_inject(atoi(sk), e);
+            port_ui_miniapp_key_inject(atoi(sk), e);
             reply("key %s evt=%d pushed", sk, e);
         }
     } else if (strcmp(cmd, "back") == 0) {
-        if (PageManager_GetCurrent() == &Page_Main) {
+        if (!port_ui_back()) {
             reply("already at main page");
         } else {
-            PageManager_Back();
             reply("back requested");
         }
     } else if (strcmp(cmd, "tab") == 0) {
@@ -187,7 +184,7 @@ static void handle_line(char *line)
             reply("tab <0=APPS 1=CALL 2=REC 3=SYS>");
         } else {
             int idx = atoi(s);
-            page_main_request_tab(idx);
+            port_ui_request_tab(idx);
             reply("tab %d requested", idx);
         }
     } else if (strcmp(cmd, "cat") == 0) {
@@ -200,7 +197,7 @@ static void handle_line(char *line)
                   mi_catalog_count(), mi_catalog_message());
         }
     } else if (strcmp(cmd, "fps") == 0) {
-        reply("miniapp fps(last window)=%d", page_miniapp_last_fps());
+        reply("miniapp fps(last window)=%d", port_ui_miniapp_last_fps());
     } else if (strcmp(cmd, "reboot") == 0) {
         reply("rebooting...");
         vTaskDelay(pdMS_TO_TICKS(50));

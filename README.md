@@ -215,12 +215,14 @@
 护栏脚本按"谁 include 谁"判层，6 条规则：**G1** 反向依赖、**G2** UI 直接 include BSP / `esp_lcd_*` / `driver/gpio.h`、**G3** 公共头暴露板级硬件类型、**G4** 中间层 include `lvgl.h`、**G5** 公共头里的 `extern` 可变全局、**G6** 模块环。
 
 ```powershell
-python tools/layering/layer_guard.py                                        # 盘点：27 处存量全部列出
+python tools/layering/layer_guard.py                                        # 盘点：28 处存量全部列出
 python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json  # 只报新增（CI 用）
 ```
 
 > 2026-11-20 解耦之前实测 **55 处跨层违规**（52 high / 3 medium）。本轮把 UI 的 15 处 BSP 依赖、`web_server` 的 5 处业务直调、打卡水印的 `lv_canvas` 上屏全部切开，
-> 降到 **27 处存量**并登记成基线，**新增 0**，CI 已挂这条 step。剩下的按设备类抽驱动（合并 `drv_jpeg` 5→1、`drv_http` 7→1）再收口。
+> 降到 **27 处存量**并登记成基线，**新增 0**，CI 已挂这条 step。2026-12-17 收尾把 `web_server` / `port_shell`
+> 的 UI 直连改为经 `platform/port_ui.h`（UI 桥 `ui/ui_bridge.c`）调用，并修正 `layer_guard` 误扫组件测试桩；
+> 存量登记为 **28 条 / 14 文件**（新增仅 `xiaozhi_service` 的 S12 小应用工具 attach 1 条）。剩下的按设备类抽驱动（合并 `drv_jpeg` 5→1、`drv_http` 7→1）再收口。
 > 单片可回滚的例外写法：`// layer-guard:ignore <理由>`。
 
 ### 3.7 小应用的渲染后端：从"图元回放"走向"官方光栅器"（2026-12-10）
