@@ -233,7 +233,8 @@ def test_normalize_image_missing_returns_none(media_dir):
 
 
 def test_normalize_image_keeps_compliant_jpeg(media_dir):
-    Image.new("RGB", (640, 360)).save(media_dir / "ok.jpg", "JPEG", quality=85)
+    # CIMG_PIXEL_CAP 已下调为 320*240（对齐设备头像框），640x360 属超限需缩放
+    Image.new("RGB", (320, 240)).save(media_dir / "ok.jpg", "JPEG", quality=85)
     assert gw.normalize_image("ok.jpg") == "ok.jpg"
 
 

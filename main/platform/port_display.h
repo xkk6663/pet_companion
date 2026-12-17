@@ -54,6 +54,64 @@ lv_indev_t *disp_input_dev(void);
  */
 esp_err_t disp_fb_get(void **fb0, void **fb1);
 
+/* ── RAW 小应用独占通道（S18）──────────────────────────────────── */
+
+/**
+ * @brief 全屏零拷贝上屏：把面板切到指定 framebuffer
+ *
+ * `fb` 必须是 `disp_fb_get()` 拿到的那两块之一。ESP-IDF RGB 驱动在
+ * `esp_lcd_panel_draw_bitmap()` 里会比对指针是否落在面板 fb 区间内：
+ * 命中则**不拷像素**，只切 `cur_fb_index` 并对该区域做 cache msync（v6.1
+ * `esp_lcd_panel_rgb.c:758-773`）。落外才会 CPU 拷贝进当前 fb。
+ *
+ * 只允许在 RAW 小应用持有面板期间调用（此时 LVGL flush 已被冻结）。
+ */
+esp_err_t disp_panel_show(void *fb);
+
+/**
+ * @brief 面板当前正在扫描的那块 framebuffer（不知道就返回 NULL）
+ *
+ * 每次全屏 `disp_panel_show()` 命中面板 fb 时更新。抓帧必须用它：RAW 独占
+ * 期间 LVGL 根本不 flush，`screen_shot` 里"最后一次 flush 的缓冲"会一直停在
+ * 旧的那一块，抓到的是应用没在显示的画面（实测会抓到只有背景的半成品帧）。
+ */
+void *disp_panel_current_fb(void);
+
+/**
+ * @brief 合成一段触摸手势（press → 沿直线拖动 → release）
+ *
+ * @param steps  中间移动的帧数；0 = 原地点击。每帧之间隔 3 次 indev 读。
+ *
+ * 普通 LVGL 页面（商店、设置）没法用 `/api/miniapp/touch` 驱动，验收时靠这个
+ * 从局域网注入，等价于手指点一下或滑一下。
+ */
+void disp_touch_gesture(int x0, int y0, int x1, int y1, int steps);
+bool disp_touch_gesture_busy(void);
+
+/**
+ * @brief 区域上屏（**保底路径**，会拷像素）：给"自持 fb"的小应用用
+ *
+ * @param x_start,y_start  左上角（含）
+ * @param x_end,y_end      右下角（**不含**，内部转成驱动的含端点坐标）
+ * @param pixels           该区域的紧凑像素（stride = 区域宽 × bpp）
+ *
+ * 只有当 `display` 核心没拿到面板 fb（外部注入失败）时才会走到这里：
+ * 驱动会把这块像素拷进当前显示中的 fb —— 能出画面，但快速动画可能轻微撕裂。
+ */
+esp_err_t disp_panel_blit(int x_start, int y_start, int x_end, int y_end, const void *pixels);
+
+/**
+ * @brief 冻结/恢复 LVGL 上屏（RAW 期间 LVGL 不得再把像素拷进面板 fb）
+ *
+ * 冻结 = 换一个 flush guard：只调 `lv_display_flush_ready()`，不做
+ * `esp_lcd_panel_draw_bitmap()`。主 UI 正常期间是原回调，零影响。
+ * 幂等；必须在 LVGL 线程或持 `disp_lock()` 的上下文里调用。
+ */
+esp_err_t disp_flush_freeze(bool frozen);
+
+/** 当前是否处于冻结态（给 rawp 做状态自检）。 */
+bool disp_flush_frozen(void);
+
 /* ── 触摸自检（串口 shell / 无线时用） ───────────────────────────── */
 
 /** indev 已读到的次数（>0 说明 LVGL 确实在读触摸，0 说明读这条链断了）。 */

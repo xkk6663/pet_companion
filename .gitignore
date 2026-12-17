@@ -130,3 +130,18 @@ app_scripts_probe/
 flash_both.ps1
 snake_main.lua
 /*.dfn
+
+# 个人资料（求职 / 评估记录 / 课程设计报告）不随项目入库
+docs/求职/
+docs/CIS评估台/
+docs/汇报/课程设计模版*.doc
+docs/汇报/桌宠伴侣技术汇报/*_2026-*.pptx
+docs/汇报/桌宠伴侣技术汇报/tools/
+
+# 本地联调探针脚本（含临时设备地址/口令，不入库）
+tools/lan_accept.py
+tools/lan_check.py
+tools/store_hang_probe.py
+tools/store_probe.py
+tools/store_scroll_probe.py
+tools/verify_all.py

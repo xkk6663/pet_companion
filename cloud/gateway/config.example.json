@@ -9,5 +9,5 @@
   "command_table": ["打卡", "拍照", "点歌", "换壁纸", "自拍"],
   "log_file": "/opt/pet_gateway/gateway.log",
   "max_pcm_seconds": 10,
-  "public_base": "http://120.76.230.17:8081"
+  "public_base": "http://<server>:8081"
 }

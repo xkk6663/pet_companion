@@ -144,6 +144,15 @@ int miniapp_runtime_touch_snapshot(int ids[], int xs[], int ys[], int max);
  * ============================================================ */
 void miniapp_runtime_set_exit_cb(void (*cb)(void));
 
+/**
+ * @brief 请求退出当前小应用（软停）——任意任务可调，不阻塞
+ *
+ * 与 MODE 键同一条语义：宿主页注册了 exit_cb 就走那条（切回主界面）；
+ * 没有宿主页时退化为置 `stop_req`，下一轮 tick 回收 VM。
+ * `display` 模块的 exit-gesture（`cap_lua_stop_job`）就落在这里。
+ */
+void miniapp_runtime_request_exit(void);
+
 /** 音效自检：成功/失败次数（/api/miniapp/list 的 snd 字段）。 */
 void miniapp_sound_stats(int *ok, int *fail);
 

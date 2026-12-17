@@ -96,10 +96,10 @@
 | | TTS `qwen-audio-3.1-tts-flash` | 少女音，WAV 24 kHz；流式 WAV 需重写头（否则播放器读成 4 万秒） |
 | | VL（多模态消息段） | 把设备上行的 JPEG 作为 image 段塞进 LLM = 看图回答 |
 | | Embedding | 长期记忆、表情包语义检索 |
-| **L2 编排** | AstrBot v4.29.1（容器 :6185） | 人格「大肥鱼」+ 插件体系：`pet_device`（工具注册）· `livingmemory`（记忆）· `omnidraw`（生图）· `music` · `proactive_chat`（主动关怀）… |
+| **L2 编排** | AstrBot v4.29.1（容器 :6185） | 人格「大肥鱼」+ 插件体系：`pet_device`（设备能力→LLM 工具）· `pet_memory`（长期记忆）· `pet_miniapp`（一句话生成 Lua 小应用+封面）· `livingmemory` · `omnidraw` · `music` · `proactive_chat` … |
 | **L1 接入** | `pet-gateway`（FastAPI :8081，systemd） | 设备唯一长连接、工具中继、媒体归一化、主动推送。`MemoryMax=256M` 防 OOM 拖垮宿主 |
 
-### 2.2 网关对外只有 7 个入口
+### 2.2 网关对外入口
 
 | 入口 | 方向 | 作用 |
 |---|---|---|
@@ -108,8 +108,9 @@
 | `POST /action` | 插件 → 设备 | 工具中继：把动作转成 WS `action` 帧并**同步等回执** |
 | `GET /caps` | 插件 ← 设备 | 查设备自述的能力表（工具名 / 描述 / 参数 / 别名） |
 | `POST /push` | 插件 → 设备 | 主动推送（"该睡觉了"）：`emotion → text →（可选）audio` |
+| `POST /apps/deploy` | 插件 → 云 → 设备 | **v2 小应用闭环**：按官方 App 包落盘 `static/apps/<id>/`，再下发 `miniapp_apps_install`（附 `/apps/publish` `/apps/list` `/apps/remove`；旧 `/miniapp/*` 保留作回退） |
 | `GET /media/{name}` | 设备 ← 云 | AstrBot 产出的图片/语音出口（AstrBot 的 SSE 只给文件名，设备只会按 URL 取） |
-| `GET /health` | 运维 | `{"ok":true,"tts":true,"stt":true,"sessions":…,"caps":…}` |
+| `GET /health` | 运维 | `{"ok":true,"tts":true,"stt":true,"sessions":…,"caps":…,"apps_v2":true,"apps_v2_action":"miniapp_apps_install"}` |
 
 ### 2.3 云端替设备扛下的三件事
 
@@ -224,22 +225,52 @@ python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline
 
 ### 3.7 小应用的渲染后端：从"图元回放"走向"官方光栅器"（2026-12-10）
 
-Lua 小应用（`display` 模块）这条链路当前有两代后端，**第二代已定方案、待实施**：
+Lua 小应用（`display` 模块）这条链路有两代后端，**第二代已落地、编译通过、真机验收（2026-12-10 夜）**，靠 `CONFIG_MI_DISPLAY_BACKEND_OFFICIAL` 切换（默认 y）：
 
-| | 一代（现状） | 二代（S18 计划） |
+| | 一代（回退档，`=n`） | 二代（默认，`=y`） |
 |---|---|---|
 | 渲染 | Lua 画图元 → `miniapp_screen` 采集场景 → LVGL 在 `LV_EVENT_DRAW_MAIN` 里回放 | Lua 调官方 `display` → **官方 span 光栅器直写像素**（`display_raster`） |
-| 上屏 | LVGL 失效 + 面板 direct flush | 脏矩形 → 面板 fb **零拷贝**，借 LVGL 的 buffer 轮换/swap 语义 |
-| 实测 | `clock_dial` 537 图元 → **146 ms/帧、5 fps**（CPU 90~99%） | 目标 ≤ 25 ms / ≥ 20 fps |
-| 结论来源 | 分段计时 `seg[bg=3~6 sh=114~155 tx≈0]us`；同样本对比 neon 480 图元全屏反而只要 97 ms ⇒ **耗时随图元数线性、与像素面积无关**（≈200~270 µs/图元，是 LVGL 单图元固定开销） | — |
+| 上屏 | LVGL 失效 + 面板 direct flush（每帧全屏 768 KB 拷贝） | 脏矩形 → 面板 fb **零拷贝**：指针命中面板 fb，驱动只切 `cur_fb_index` + msync，**一个字节都不拷** |
+| 实测 | `clock_dial` 537 图元 → **146 ms/帧、5 fps**（CPU 90~99%） | neon 整屏 480 图元 → **40.5~46 ms/帧、19~22 fps**；clock 局部 376×376 → 88~97 ms、6.5~7 fps |
+| 上屏开销 | 含在 146 ms 里 | `present=0.29~0.56 ms`、`sync=0`、`copy_rects=0`、`dropped=0` ⇒ **上屏已趋近 0，剩余全是混合开销** |
+| 结论来源 | 分段计时 `seg[bg=3~6 sh=114~155 tx≈0]us`；同样本对比 neon 480 图元全屏反而只要 97 ms ⇒ **耗时随图元数线性、与像素面积无关**（≈200~270 µs/图元，是 LVGL 单图元固定开销） | `[core] fps=../draw=../present=../sync=..` 分段日志；带宽基准 `memset 34 MB/s / rmw 22 MB/s` 说明剩余瓶颈是 PSRAM 上逐像素读-改-写 |
 
-已拍板的两个决策：**① 走零拷贝**（给官方 `display_config_t` 加 `external_fb[2]` 注入，1 处 patch、可回灌上游；
-不自持 fb，避免每帧 768 KB memcpy 把全屏游戏压到 18~20 fps）；**② `screen:image()` 一期不做**
-（保持 `not supported`，`blit` 覆盖裸像素，等 M6 视需求再搬 `lua_module_image`）。
+实现要点（细节见 S18 §14 实施记录）：
+
+- **内部双缓冲**：生态包几乎都写 `display.open()`（请求 1 块缓冲）。核心借到面板 2 块 fb 后**内部升到 2 块**，
+  两块交替 + `begin()` 把上一帧脏区同步过去 ⇒ 永不写正在扫描的那块，无撕裂；`info.framebuffer_count` 仍按请求值上报（官方契约断言不动）。
+- **整屏重绘跳过无用 sync**：上一帧已覆盖整屏、本帧又不清屏时（neon 这类），那份 768 KB PSRAM→PSRAM 拷贝整段跳过，
+  `sync` 22~32 ms → 0，fps 13.5 → 20+。
+- **LVGL 冻结**：小应用独占期间把 flush 换成"只回 `flush_ready`"的 guard，LVGL 一个像素都不往面板 fb 拷；
+  退出（`screen:close` / MODE / VM 回收）解冻 + 整屏 invalidate，主 UI 立刻回来。
+- **退出必须硬停 VM**：`neon_strike` 这类自己 `while` 主循环、不自查 `app.exit()` 的包，光置停止标志收不掉
+  （会继续画到把 IDLE0 饿死、`task_wdt` 触发、后续 launch 全部 `runtime busy`）。Lua 计数钩子现在检查停止标志并
+  `luaL_error("stopped by host")` 主动 abort。
+- **决策**：① 走零拷贝（给官方 `display_config_t` 加 `external_fb[2]`，1 处可回灌 patch）；② `screen:image()` 一期不做，
+  保持 `not supported`（`mi_lua_image.c` 是桩），贴图走 `blit`。
+- **体积**：bin 8,378,912 B（0x7fda20，比移植前 +34 KB），app 分区余 402 KB。
+- **未做**：画面撕裂/花屏的视觉证据（当时 Wi-Fi 不通，HTTP 抓帧用不了）；Wi-Fi 失败重连的退避（`reason=201` 时每 2 s 一轮扫描会把 clock 从 7 fps 压到 1 fps）。
 
 同一轮还把任务栈这块内部 RAM 的大头做了治理：**碰 flash（读也算）的任务留内部栈，其余搬 PSRAM 或改 `.bss` 静态栈**
 （已落 PSRAM 9 个任务 34,816 B、`.bss` 6 个 29,184 B），全表 23 项 104,448 B。
 判据、真机账单、8 条坑与复测清单见《内存优化可执行方案》§18；移植步骤见 S18 计划。
+
+### 3.8 一句话生成 Lua 小应用：云端到端侧闭环（2026-12-17）
+
+链路：**AstrBot 大模型写 `scripts/main.lua` → 插件预检并自动绘制 64×64 封面 →
+网关 `POST /apps/deploy` 按 ESP-Claw 官方包落盘 → 下发 `miniapp_apps_install` →
+设备逐文件校验、候选 VM 跑首帧、原子切换并自启动**。真机已用一句话生成并跑通
+「石头剪刀布」「猜数字」「打地鼠」三个小应用，MODE 退出后 APPS 列表自动刷新且显示云端生成的封面。
+
+收尾阶段修掉的四个实机阻断：
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| 生成后 60s 超时，设备毫无反应 | 网关 `/apps/deploy` 把设备动作名写成 `apps_install`（固件只认 `miniapp_apps_install`） | 改动作名并在缺能力时返回 `device_no_app_package`；`/health` 暴露 `apps_v2_action` |
+| 复杂 Lua 一解析就重启（Stack protection fault） | `MI_TASK_STACK` 仍是 8 KB，与静态池 12 KB 不一致，`luaH_newkey` 解析栈溢出 | 统一为 12 KB（`TASK_INT_STATIC(s_mi, 12*1024)`）并同步 `s_task_reg` 报表 |
+| 跑几帧冻结、首帧残留 | 生成代码给 `screen.circle` 传浮点坐标，`luaL_checkinteger` 直接报错；连续 3 次 tick 报错即 teardown | Lua 绑定新增 `arg_int/arg_optint` 四舍五入容错，提示词同时要求整数坐标 |
+| 新应用装完不在 APPS 列表里 | APPS 页只轮询 `mi_store_change_seq()`，但提交包时从未 bump 序号 | `commit_root()` 成功后 `mi_store_notify_changed()`，1 s 内自动重扫 |
+| 封面不显示、只有 `LUA` 占位 | 云端原先生成 128×128，超过固件图标解码缓冲上限 `64×64×8`，解码被静默放弃 | 插件改为 128×128 超采样后 LANCZOS 缩 64×64 JPEG；网关写 `launcher.json.icon` |
 
 ---
 
@@ -473,21 +504,25 @@ littlefs_content/             烧进 storage 的模型与素材（不进固件�
 docs/                         工程规范 / 开发文档 / 项目规划 / 汇报 / 硬件图
 docs/assets/svg/              10 张架构图（系统全景 / 接入拓扑 / 分层模型 / 时序 / 媒体链路…）
 
-cloud/                        云端侧全部代码（init/部署说明见 cloud/README.md）
+cloud/                        云端侧全部代码（部署顺序/接口契约见 cloud/README.md）
 ├── gateway/                  网关 ws_gateway.py + config.example.json + systemd + 部署脚本
 ├── music_proxy/              点歌音源代理（Docker，:8080）
 ├── memory/                   S10 记忆工具：夜间抽取 / 保留期 / 查询 + timer
-└── astrbot_plugin_pet_memory/ AstrBot 长期记忆插件
+├── astrbot_plugin_pet_device/  设备能力自述 → LLM 工具（pet_punch 等）
+├── astrbot_plugin_pet_memory/  AstrBot 长期记忆插件
+├── astrbot_plugin_pet_miniapp/ 一句话生成 Lua 小应用 + 自动封面插件
+└── skills/pet-miniapp-lua/   小应用生成规范（SKILL.md）
 
 tools/diag/                   设备侧联调：serial_watch / verify_pet_loop / screen_shot
 tools/layering/               分层护栏 layer_guard.py + 存量基线（CI 直接调用）
+tools/export_esp_claw_pack.py · migrate_legacy_miniapps.py · refresh_app_meta.py  小应用包导出/迁移/元数据刷新
 recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，见目录 README）
 ```
 
 | 规模 | 数值 |
 |---|---|
 | 设备端代码 | **70,939 行 / 173 个 `.c`·`.h`·`.cpp`**（`main/` + `components/mcu_*`，不含 vendor；含 `ui/fonts` 生成的字体 C **20,228 行**；业务代码 50,251 行） |
-| 云端代码 | 1,708 行 Python（网关 + 音源代理） |
+| 云端代码 | **约 6.2k 行 Python**（网关 2,071 + 3 个 AstrBot 插件 + 音源代理 + 记忆工具） |
 | 分层护栏 | 7 条规则（G1~G7），存量违规已登记基线，新增违规 CI 直接失败；`components/mcu_*` 按 class 纳入检查 |
 
 ---
@@ -529,7 +564,9 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 | `tools/shot_frame.py` + `tools/frame_to_png.py` | 局域网抓 RGB565 帧（`/api/display/frame`）并转 PNG，可 SHA 对比判断"画面是否真变了" |
 | `tools/build_now.ps1` / `tools/flash_now.ps1` | 只编译 / 只刷写，日志落 `build_now.log`、`flash_now.log` |
 | `tools/bin_has_str.py` | 校验"固件里到底有没有这段代码"（`.bin` 字符串命中计数），避免刷了旧镜像白调一轮 |
-| [`cloud/README.md`](cloud/README.md) | 云端四个子目录的部署顺序 + **需要自备但绝不入库**的密钥清单 |
+| [`cloud/README.md`](cloud/README.md) | 云端各组件的部署顺序、小应用发布链路 + **需要自备但绝不入库**的密钥清单 |
+| [`cloud/astrbot_plugin_pet_miniapp/README.md`](cloud/astrbot_plugin_pet_miniapp/README.md) | 一句话生成小应用插件：v2 App 包 / 封面生成 / 预检与错误话术 |
+| [`cloud/astrbot_plugin_pet_device/README.md`](cloud/astrbot_plugin_pet_device/README.md) | 桌宠设备工具插件：caps 自动同步与 `/action` 转发 |
 
 **排障口诀**：先看 `[GW]` 日志定位"云端没发 / 设备没收到"，再看设备 `EVT:` 日志定位
 "收到没处理"，最后看 `[pet_device]` 判断"模型有没有调工具"。三段都用逐帧日志，
@@ -547,6 +584,7 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 - [S16 小应用包格式对齐 ESP-Claw 官方生态](docs/开发文档/S16_Lua小应用包格式对齐ESP-Claw官方生态_技术方案.md) —— launcher/scripts/assets 包结构、DFN1 字库、API 契约
 - [S17 Lua 小应用业务整体移植](docs/开发文档/S17_Lua小应用业务整体移植_可执行计划.md) —— 生态包逐项落地清单
 - [S18 官方 `lua_module_display` 完整移植](docs/开发文档/S18_官方lua_module_display完整移植_可执行计划.md) —— **渲染后端换血**：官方光栅器 + 零拷贝上屏，M0~M6 阶段与验收矩阵
+- [S19 显示所有权与帧一致性](docs/开发文档/S19_显示所有权与帧一致性_根治频闪残留黑屏.md) —— 显示所有权、帧提交一致性与残留黑屏治理
 - [内存优化可执行方案 · §18 任务栈专项](docs/开发文档/内存优化可执行方案.md) —— 栈能不能搬（碰 flash 读也算）、`.bss` 静态栈、真机账单与 8 条坑
 - [S14 大肥鱼对话浮窗（纯 C）](docs/开发文档/S14_大肥鱼对话浮窗_纯C改造说明.md) —— 状态胶囊、两行字幕流、字模层级、滑入淡入与 child0 踩坑
 - [S15 设备屏幕抓图与移植指南](docs/开发文档/S15_设备屏幕抓图_局域网调试与移植指南.md) —— framebuffer 直读、BMP 流式发送、局域网抓图、移植到其他项目

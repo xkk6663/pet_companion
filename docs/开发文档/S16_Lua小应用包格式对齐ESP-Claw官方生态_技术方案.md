@@ -656,6 +656,37 @@ curl -X POST http://<ip>/api/apps/install \
 1. **不做 LVGL 兼容层**（方案 C 挂起）：生态里真正的 lvgl 应用仍然不能在设备上运行，
    但现在会"明确拒装 + 说清缺哪个模块"，不会再出现"装上了打不开"。
 2. **`require` 依旧不加载文件**：多脚本生态包（`require("./util")`）会被 `unsupported_module:./util` 拒绝。
-3. **图标仍未渲染**：`icon` 只解析校验，APPS 列表仍为文字（P2）。
+3. ~~**图标仍未渲染**：`icon` 只解析校验，APPS 列表仍为文字（P2）。~~ 已于 2026-12-17 闭环：
+   APPS/商店列表按 `launcher.json.icon` 读取 64×64 封面；云端 `pet_miniapp` 插件自动绘制
+   `assets/icon.jpg`（详见下方 §G）。
 4. **预检是文本扫描**：动态拼接的 `require(var)` 扫不到，这类包会在编译阶段报 `bad_source` 兜底。
+
+---
+
+## G. 云端自动封面与 v2 下发闭环（2026-12-17 收尾）
+
+### G.1 `/apps/deploy` 动作名对齐
+
+- 网关原先把 v2 包安装动作写成 `apps_install`，与固件 MCP 工具暴露名
+  `miniapp_apps_install`（`self.miniapp.apps_install`）不一致，设备不识别导致 60 s 超时。
+- 已改为 `miniapp_apps_install`；下发前检查设备 caps，缺该动作返回
+  `{"ok":false,"reason":"device_no_app_package","published":...}`；`/health` 暴露
+  `apps_v2: true` 与 `apps_v2_action: "miniapp_apps_install"` 便于线上确认版本。
+
+### G.2 云端封面生成（64×64）
+
+- `astrbot_plugin_pet_miniapp/main.py` 新增 `_make_cover(name, app_id, glyph)`：
+  按应用名/id 关键词选渐变色主题，128×128 超采样绘制圆角描边 + 居中主字（带投影），
+  最后 LANCZOS 缩为 **64×64 JPEG** 写入 `assets/icon.jpg`，随 `files` 一起 POST `/apps/deploy`。
+- 主字优先取工具可选参数 `cover`（1 字符），否则取 `name` 首字；模型无需生成图片。
+- 固件 `miniapp_icon.c` 解码缓冲上限为 `64×64×8`（RGB888 约 104×104），
+  128×128 原图会被静默放弃并显示 `LUA` 占位；统一 64×64 后 APPS/商店显示正常。
+- 网关 `_app_manifest()` 在 `icon not in files` 时告警并回退；`assets/icon.jpg` 存在则自动写
+  `launcher.json.icon = "assets/icon.jpg"`。
+
+### G.3 真机结论
+
+- 一句话生成 `rps` / `guessnum` / `whackamole` 均成功发布、安装并自动启动；
+- MODE 退出后新应用在 APPS 列表自动出现并显示云端封面（`石` / `猜` 主字）；
+- 历史无封面包（`timer` / `catchcandy` 旧版）重新生成即可带封面。
 

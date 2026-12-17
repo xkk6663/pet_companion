@@ -1,0 +1,18 @@
+name: astrbot_plugin_pet_device
+display_name: 桌宠设备
+short_desc: 大肥鱼的手 —— 打卡、拍照、点歌、换壁纸，直接操作桌上的 ESP32 桌宠
+desc: >-
+  把边缘设备（ESP32-S31 桌宠）的物理能力注册成 LLM function tool：
+  打卡/考勤、拍照存档、点歌播放、换壁纸、查询设备状态。
+  LLM 决定调用后，插件经网关 /action 转发给设备执行，再把真实结论交回模型。
+  设备离线或动作失败时返回明确原因，避免模型凭空编造“已经做好了”。
+help: 设备在线时自动可用。用户在对话里说“打个卡”“拍张照”“放首晴天”“换个壁纸”即触发。
+version: 1.0.0
+author: dafy
+repo: ""
+astrbot_version: ">=4.17.0"
+tags:
+  - 工具
+  - 桌宠
+  - 设备
+  - 边缘

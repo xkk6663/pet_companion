@@ -14,6 +14,7 @@
 #include "esp_log.h"
 
 #include "miniapp_catalog.h"
+#include "catalog_ca.h"
 
 static const char *TAG = "MI_ICON";
 
@@ -97,7 +98,9 @@ static bool http_get_small(const char *url, uint8_t **out, int *len)
         .url = url,
         .timeout_ms = 15000,
         .buffer_size = 2048,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        /* 商店同源（skills-lab.esp-claw.com），全局 bundle 匹配不到它的链，
+         * 复用商店内置的 trust anchor，见 catalog_ca.h */
+        .cert_pem = CATALOG_CA_PEM,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (cli == NULL) {
@@ -158,8 +161,13 @@ static bool builtin_icon_copy(const char *id, uint8_t **out, int *len)
     return false;
 }
 
-/** 读/下载 图标 jpg：先看应用目录，再看 .icons 缓存，最后按生态 URL 拉一份。 */
-static bool obtain_jpg(const char *id, const char *rel, uint8_t **out, int *len)
+/** 只读本地图标 jpg：应用目录 → .icons 缓存 → 内置封面。
+ *  ★ 2026-12-11：这个函数会被 LVGL 任务（page_store 的 rebuild）直接调用，
+ *    绝对不能在这里发网络请求。之前 mi_icon_get 走到"按生态 URL 拉一份"分支，
+ *    商店页 27 个应用 = LVGL 任务里连续 27 次 TLS 握手，表现为点商店后
+ *    CPU 100%、触屏全无响应、面板停在最后一帧。网络预取改由 mi_cat 任务做
+ *    （见 miniapp_catalog.c 的 prefetch_icons）。 */
+static bool obtain_jpg_local(const char *id, const char *rel, uint8_t **out, int *len)
 {
     char p[200];
     /* 1) 已安装目录 */
@@ -179,6 +187,17 @@ static bool obtain_jpg(const char *id, const char *rel, uint8_t **out, int *len)
     if (builtin_icon_copy(id, out, len)) {
         return true;
     }
+    return false;
+}
+
+/** 带网络拉取的完整版本：只允许在 mi_cat 后台任务里调用（见 mi_icon_prefetch）。 */
+static bool obtain_jpg(const char *id, const char *rel, uint8_t **out, int *len)
+{
+    if (obtain_jpg_local(id, rel, out, len)) {
+        return true;
+    }
+    char p[200];
+    snprintf(p, sizeof(p), "%s/.icons/%s.jpg", mi_catalog_root(), id);
     /* 3) 生态拉取，落缓存 */
     char url[240];
     snprintf(url, sizeof(url), "https://skills-lab.esp-claw.com/raw/apps/%s/%s", id,
@@ -295,8 +314,8 @@ const lv_image_dsc_t *mi_icon_get(const char *app_id, const char *rel_icon)
     }
     uint8_t *jpg = NULL;
     int len = 0;
-    if (!obtain_jpg(app_id, rel_icon, &jpg, &len)) {
-        return NULL;
+    if (!obtain_jpg_local(app_id, rel_icon, &jpg, &len)) {
+        return NULL;   /* 没有本地图标就让调用方画占位，网络预取完成后再重建 */
     }
     s = slot_alloc();
     bool ok = (s != NULL) && decode_to_rgb565(jpg, len, s->pix);

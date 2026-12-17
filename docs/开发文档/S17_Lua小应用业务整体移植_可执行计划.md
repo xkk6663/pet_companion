@@ -370,3 +370,20 @@ curl "http://<ip>/api/apps/list"                    # current==snake，mode=claw
 2. **图标规格**：统一 64×64（`tab_apps` 行高 64→72；`page_store` 行同规格；LRU 8 张 ≈ 64 KB PSRAM）。
 
 > 其余按本文件执行；编译与烧录仍按项目约定由你手动执行，我只给代码与验证命令。
+
+---
+
+## 10. 收尾验收记录（2026-12-17）
+
+- **云端生成链路**：AstrBot 一句话 → `pet_miniapp_build` → `/apps/deploy` → 设备
+  `miniapp_apps_install`；`rps`（石头剪刀布）、`guessnum`（猜数字）、`whackamole`（打地鼠）
+  均实现安装、自动启动、触摸交互与 MODE 退出。
+- **应用封面**：插件自动生成 64×64 `assets/icon.jpg` 并写入 `launcher.json.icon`；
+  APPS 列表实测显示“石”“猜”等主题封面，不再回落 `LUA` 占位。
+- **APPS 列表刷新**：`miniapp_store.c::commit_root()` 提交后 `mi_store_notify_changed()`，
+  退出应用后新应用 1 s 内自动出现在 APPS 列表，无需切换 tab。
+- **运行时加固**：miniapp 任务栈统一 12 KB（R4 风险由 8 KB 上调为 12 KB）；
+  `screen.*` 绑定对浮点坐标四舍五入容错；复杂 Lua 解析不再触发栈保护重启。
+- **遗留（不阻塞）**：
+  - `whackamole` 每帧重画全屏背景导致 FPS ~12 / CPU 100%，提示词已引导只画变化元素；
+  - 历史包 `timer` / `catchcandy`（旧版无封面）需重生成才会带封面。

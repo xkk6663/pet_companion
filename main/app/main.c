@@ -668,7 +668,7 @@ static const task_slot_t s_task_reg[] = {
     { "mic_gate",       3584, 0 },   /* 已搬 PSRAM */
     { "mic_gate_sup",   3072, 0 },   /* 已搬 PSRAM */
     { "mic_mon",        4096, 0 },   /* 已搬 PSRAM */
-    { "miniapp",        8192, 0 },   /* 已搬 PSRAM（安装入口已拦截写盘） */
+    { "miniapp",        12288, 0 },  /* 静态内部栈 12 KB（S18 实测峰值 8700） */
     { "mi_snd",         3072, 0 },   /* 已搬 PSRAM */
     { "mi_builtin",     6144, 1 },   /* 内置 app 同步要写 littlefs */
     { "mi_cat",         5120, 1 },

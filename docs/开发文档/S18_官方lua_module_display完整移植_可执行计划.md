@@ -464,3 +464,120 @@ for (uint8_t i = 0; i < config->framebuffer_count; ++i) {
 3. 加 Kconfig 开关 `CONFIG_MI_DISPLAY_BACKEND_OFFICIAL`（默认 **n**，M2 起用它二选一后端）。
 4. 跑一次"现行版验收清单"（六个包出画面 + MODE 退出），确认起点可回退。
 5. 进 M1（官方渲染核落地 + 像素自检），**不改上屏路径**。
+
+---
+
+## 14. 实施记录（M0~M5 落地情况，2026-12-10）
+
+> 状态：**已落地、编译通过、已刷机验收（仅拍照类证据缺，见 §14.5 未完成项）**。本节记录"实际怎么做的、和计划的差异、待验项"。
+
+### 14.1 代码落点
+
+| 路径 | 内容 | 性质 |
+|---|---|---|
+| `main/middleware/miniapp/display/*` | 官方 7 个 `.c` + 7 个 `.h`（display_core/raster/text/bitmap/dirty/color + lua_module_display） | **原样拷贝**，只有 `display_core.h/.c` 打 §8 patch |
+| `main/middleware/miniapp/display_port/include/display_service.h` | 服务最小子集（**不含 lvgl.h**，加 `get_framebuffers` 扩展） | 新写 |
+| `main/middleware/miniapp/display_port/include/cap_lua.h` | 4 个符号的垫片声明（`CAP_LUA_JOB_ID_LEN` 放大到 32） | 新写 |
+| `main/middleware/miniapp/display_port/include/lua_image.h` | `screen:image()` 桩（D2） | 新写 |
+| `display_port/mi_disp_service.c` | `open/close/is_valid/get_info/raw_blit/get_touch_snapshot/get_framebuffers` | 新写 |
+| `display_port/mi_disp_rawp.c` | RAW 上屏通道（零拷贝切换 + 保底逐矩形拷贝 + fps 日志） | 新写 |
+| `display_port/mi_cap_lua.c` | job id / 退出清理 / stop_job → `miniapp_runtime_request_exit()` | 新写 |
+| `display_port/mi_lua_image.c` | `ESP_ERR_NOT_SUPPORTED` | 新写（桩） |
+| `components/esp_painter/` | 官方一字库组件（Kconfig 只开 `ESP_PAINTER_BASIC_FONT_24=y`） | 原样拷贝 |
+| `main/platform/port_display.c` | 新增 `disp_panel_show()`（全屏零拷贝切 fb）、`disp_panel_blit()`（保底区域拷贝）、`disp_flush_freeze()`（flush guard）、`disp_flush_frozen()` | 改 |
+| `main/middleware/miniapp/miniapp_runtime.c` | 新增 `miniapp_runtime_request_exit()`；`vm_teardown_locked()` 与 claw 路径在 `lua_close` 前跑 `mi_cap_lua_run_exit_cleanup(L)` | 改 |
+| `main/ui/page_miniapp.c` | RAW 期间 tick 只采触摸、不 invalidate；页面销毁兜底 `mi_disp_rawp_exit()` | 改 |
+| `main/middleware/miniapp/mi_modules.c` | `display` 走哪份 `luaopen_display` 由 Kconfig 决定；official 模式调 `lua_module_display_register()` | 改 |
+| `main/Kconfig.projbuild` | 新增 `MI_DISPLAY_BACKEND_OFFICIAL`（default **y**） | 改 |
+| `main/CMakeLists.txt` | 源文件按开关二选一；include 加 `display` / `display_port` / `display_port/include`；`PRIV_REQUIRES` 加 `esp_painter` | 改 |
+
+### 14.2 与计划的差异（都是为了让"生态包里写 `display.open()` 的那些"也快）
+
+1. **内部双缓冲（`fb_count`）而不是照请求值开缓冲** —— 计划里假设"请求 2 块才双缓冲"，但实测生态包几乎都写 `display.open()`（`framebuffer_count=1`，默认值）。1 块缓冲 + 面板 2 块 fb 的后果是：每帧都往**正在扫描**的那块写 → 撕裂。于是 patch 里加了一条：`display_create()` 若能借到面板 2 块 fb，则内部一律升到 2 块（`begin/present/delete` 全用 `fb_count` 判断），而 `config.framebuffer_count` 仍保存 Lua 请求值 —— `info.framebuffer_count` / `stats.framebuffer_bytes` 照旧上报请求值，官方 `display_contract.lua` 第 31/82 行的断言不受影响。
+2. **`stats.framebuffer_bytes` 仍报"请求值 × 帧字节"**（契约要求），但实际占 PSRAM = 0（面板 fb 是借的）。文档口径以本节为准，别再写"借面板 = framebuffer_bytes 0"。
+3. **`mi_display.c` 没有删除，而是编译期排除**（`MI_DISPLAY_BACKEND_OFFICIAL=n` 才编）。理由：留一条一条命令就能回退的路，比"删了再从 git 捞"稳；两份实现都在仓库里，靠开关保证 `luaopen_display` 不冲突。
+4. **服务层没有 `lv_draw_buf` / capture / observers**：本工程用 `esp_lvgl_port`，没有 `esp_lv_adapter`，这些 API 全不会有人调；留着反而逼中间层 include lvgl（违反 G4）。
+5. **`display_service_session_get_framebuffers()` 是本工程新增的第 7 个符号**：官方 core 自己去 `heap_caps_alloc`，没有"借面板 fb"的入口，只能加一个查询函数（在 §8 patch 范围内）。
+
+### 14.3 编译结果（2026-12-10 11:56）
+
+- `idf.py build` 通过；新增源码全部参与编译（日志可见 `display_core.c.obj` / `lua_module_display.c.obj` / `mi_disp_rawp.c.obj` / `esp_painter` + `basic_font_24.c.obj`）。
+- `display_audio_photo.bin` = **0x7fd430（8,377,392 B）**，比移植前（8,344,064 B）**+33 KB**；app 分区 `0x860000`，**余 0x62bd0（404 KB，5%）**。
+- 二进制字符串自检：`RAW enter`、`display already open` 均在镜像里 → 官方模块与 RAW 通道确实编进去了。
+- `sdkconfig` 落盘 `CONFIG_MI_DISPLAY_BACKEND_OFFICIAL=y`；`CONFIG_ESP_PAINTER_BASIC_FONT_24=y`（其它字号全 n，只进 1 份字库）。
+
+### 14.4 待真机验收（M5，需刷机）
+
+```powershell
+# 1) 刷写（用户手动）
+& 'C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe' -m esptool --chip esp32s31 -p COM9 -b 921600 `
+  write_flash 0x20000 build\display_audio_photo.bin
+
+# 2) 串口看 RAW 通道进/出 + 帧率（新日志 tag = MI_RAWP / MI_DSVC）
+python tools\serial_cmd.py --total 30 --seq "3:launch clock_dial_demo" --gate "RAW enter"
+
+# 3) 期望日志
+#   MI_RAWP  RAW enter: fb=2 bytes=768000 frozen=1
+#   MI_RAWP  [raw] fps=..50.. submit=1~3ms/frame mode=zerocopy     ← 关键：mode=zerocopy
+#   MI_DSVC  session opened/closed
+#   退出后：主界面立刻回来（flush 解冻 + 整屏 invalidate）
+
+# 4) 六个包逐个过：clock_dial_demo / neon_strike / snake / 2048 / breakout / probe
+#    判据：mode=zerocopy、fps ≥ 20、上屏无撕裂、MODE 退出后主 UI 正常
+```
+
+**已知风险（真机才能定性）**
+
+- `mode=copy` 出现 → 说明 `get_framebuffers()` 没借到 fb（面板只有 1 块 / 会话先于 fb 取到），画面会退化成拷贝路径（有轻微撕裂）。看到就查 `RAW enter: fb=?`。
+- `display_text.c` 的 `display_font_create()` 走 `fopen` 读 littlefs：**会关 cache 的行为发生在 miniapp 任务**，该任务现在是 12 KB `.bss` 内部栈（§14.5 已据此上调，原 8 KB 版实测临界）。
+
+---
+
+## 14.5 真机验收记录（2026-12-10 22:00~24:40，三轮迭代）
+
+> 环境限制：路由器不在（`WIFI_MGR: reason=201`，两个已存 SSID 全失败），`tools\shot_frame.py` 的 HTTP 抓帧用不了，本节全部结论来自 **COM9 串口日志**，没有任何"画面是否花屏/撕裂"的视觉证据。
+
+### 14.5.1 最终实测数据（固件 `0x7fda20`）
+
+| 应用 | 渲染路径 | fps | draw | present | sync | 脏像素 | 备注 |
+|---|---|---|---|---|---|---|---|
+| neon_strike | 官方 display，`mode=zerocopy` | **19.1~21.9** | 40.5~46.4 ms | 0.29~0.56 ms | **0.00** | 384,000（整屏） | 达成 §7 目标（≥20 fps / ≤25 ms 近身） |
+| clock_dial_demo | 官方 display，`mode=zerocopy` | 6.4~7.1 | 88~97 ms | 0.19~0.31 ms | 9~11 ms | 141,376~158,706 | 瓶颈＝半透明图层逐像素 RMW |
+| snake | legacy `screen` + LVGL 回放 | 12 | 35 ms | — | — | `seg[bg=12 sh=22 tx=0.9]` | 未走 RAW |
+| g2048 | legacy | 12~14 | 36 ms | — | — | `seg[bg=11 sh=23 tx=1]` | 未走 RAW |
+| breakout | legacy | 17 | 28 ms | — | — | `seg[bg=12 sh=14 tx=1]` | 未走 RAW |
+| probe | legacy | — | — | — | — | — | 能起、能退出，无画面（输入探针本来就没有） |
+
+提交侧结论不变且更强：`submit=0.28~0.34 ms/frame`、`copy_rects=0`、`dropped=0` —— **零拷贝通道本身就是"零成本"**，全部剩余开销都在绘制。
+
+### 14.5.2 根据实测做的三处代码改动
+
+1. **`display_begin()` 跳过无用 sync**（`skip_sync`）：上一帧 dirty 覆盖整屏、且本帧没有 opaque clear 时，不做那份 768 KB PSRAM→PSRAM 的同步拷贝。
+   实测收益：neon `sync` 22~32 ms → **0**，fps 13.5 → **20+**，`draw` 64~72 → 41~46 ms。
+   判据保守，最坏后果只是某帧局部看到"两帧前"内容，下帧自愈。
+2. **miniapp 任务栈 8 KB → 12 KB**（`TASK_INT_STATIC(s_mi, 12 * 1024)`），同步改 `main.c` 的 `s_task_reg` 尺寸。
+   官方 display 的 DFN1 字库解析 + span 光栅器比旧 facade 深，8 KB 版实测已到临界。
+3. **退出竞态两处清理**（见 §14.5.3）：`mi_disp_rawp_submit()` 在通道已关时静默丢弃并计数（`RAW exit ... dropped=N`）；`display_present()` 在会话失效时按"已停止"直接返回 OK。日志里不再出现 `present failed: ESP_ERR_INVALID_STATE`。
+
+### 14.5.3 验收过程中发现并修掉的两个真问题
+
+- **问题 A：退出后 VM 收不掉（严重）**。`neon_strike` 这类"自己 `while` 主循环、不自查 `app.exit()`"的包，页面关掉后仍卡在 `lua_pcall` 里继续跑：每帧 45 ms 绘制全部白烧（提交侧已丢弃），实测把 `IDLE0` 饿到 `task_wdt` 触发，之后每次 `launch` 都返回 `runtime busy`。
+  根因：原来的"停止"是**靠 present 失败抛 Lua 错误误打误撞**实现的；把那条错误静默掉后副作用消失。
+  修法：`lua_tick_yield()` 计数钩子里检查 `s_stop_req`，命中就 `luaL_error(L, "stopped by host")` 主动 abort；claw 分支本来就认 `"stopped"` 字样为正常停止（不打 ERROR、不算 `bad_source`）。
+  验证：`exit requested → RAW exit → page destroyed → session closed → teardown <app> (page closed)` 全链路每次都在 1 s 内收敛，连续起 3 个应用无 `runtime busy`、无 wdt。
+- **问题 B：`[stack]` 报表和真实尺寸对不上**。`s_task_reg` 里 `miniapp` 的尺寸是硬编码的，改了 `TASK_INT_STATIC` 但没改报表 → 报表拿 8192 去算 `used`，把 12 KB 栈算成 "used=6652"。
+
+### 14.5.4 稳定性结论
+
+- 同一固件下连续起 6 个包、每个包"进 RAW → 跑 → MODE 退出"全链路收敛，`MI_DSVC: session closed` 每次都在 1 s 内出现，无 `runtime busy`、无 `Guru`、无 `assert`。
+- 浸泡：neon 连续跑 **96 s**（38~46 ms/帧、19~23 fps），`hwm` 全程恒为 1524 B（无漂移），`RAW exit: frames=25 ... dropped=0`；第 96 s 被人手按 MODE 正常终止（不是崩溃）。
+- 启动侧：`BOOT_GUARD reset_reason=1 fail_count=2 safe_mode=0` → `marked ready`，`web_server_init` 之后 INT free=15415 / largest=10240（12 KB 栈占了 .bss，仍是本项目最紧的一环）。
+
+### 14.5.5 遗留问题（都不阻塞功能）
+
+1. **栈水位计量不可信**：三档尺寸（8192 / 10240 / 12288）读到的 `hwm` 恒为 1524~1540 B，即 `used` 跟着 `size` 线性涨（6652 / 8700 / 10764）。这个恒定残值说明静态任务的 `uxTaskGetStackHighWaterMark()` 在 `.bss` 栈上不可靠，**不能用来判"还能缩多少"**。当前按"12 KB 稳妥"取值，要精确判定得换成手动填充 pattern + 扫描，或 `uxTaskGetStackHighWaterMark2`。
+2. **Wi-Fi 重连会抢帧**：`reason=201` 时每 ~2 s 一轮扫描，会把 clock 从 7 fps 压到 1 fps（同固件、同应用，仅有无扫描之差）。建议给失败重连加退避（例如 5 次失败后 30 s 一次），这是"无网环境下的保帧"优化，尚未实施。
+3. **视觉证据缺失**：撕裂/花屏只能靠抓帧确认，需等 Wi-Fi 恢复后按 §14.4 第 5 步补。
+4. **诊断插桩未定去留**：`[bench]`（一次性带宽基准）、`[core]` / `[raw]`（2 s 一条）都还在，开销可忽略但会刷日志，是否留待定。
+
+- 首帧前 `memset` 两块 768 KB 需要 ~10 ms（一次性），`RAW enter` 日志前后会出现约 10~20 ms 的停顿，属正常。

@@ -13,6 +13,7 @@
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
+#include "catalog_ca.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -22,6 +23,7 @@
 #include "platform/task_ext.h"
 
 #include "miniapp_store.h"
+#include "miniapp_icon.h"
 #include "middleware/net/wifi_manager.h"
 
 static const char *TAG = "MI_CAT";
@@ -179,7 +181,9 @@ static bool http_download(const char *url, const char *dest)
             .url = url,
             .timeout_ms = 30000,
             .buffer_size = 4096,
-            .crt_bundle_attach = esp_crt_bundle_attach,
+            /* 商店只跟 skills-lab.esp-claw.com 说话：用内置的服务器证书链做锚，
+             * 不走全局 bundle（实测 bundle 匹配不上 GTS 链，见 catalog_ca.h）。 */
+            .cert_pem = CATALOG_CA_PEM,
         };
         esp_http_client_handle_t cli = esp_http_client_init(&cfg);
         bool ok = false;
@@ -226,7 +230,7 @@ static uint8_t *http_get_mem(const char *url, int *out_len)
         .url = url,
         .timeout_ms = 30000,
         .buffer_size = 4096,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = CATALOG_CA_PEM,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (cli == NULL) {
@@ -419,6 +423,21 @@ static void set_state(mi_cat_state_t st, const char *msg)
     }
 }
 
+/* 图标必须是"后台预取 + UI 只读"的模式：
+ * 商店页 rebuild() 在 LVGL 任务里跑，mi_icon_get() 只查本地缓存，绝不联网；
+ * 这里在 mi_cat 任务里把缺的图标一个个拉下来（第 3 步才走 https），拉完
+ * 再 +gen，商店页下一拍 tick 自动重建，图标换成真的。 */
+static void prefetch_icons(void)
+{
+    for (int i = 0; i < s_count; i++) {
+        const mi_cat_item_t *it = mi_catalog_at(i);
+        if (it == NULL || it->id[0] == '\0') {
+            continue;
+        }
+        mi_icon_prefetch(it->id, it->icon);
+    }
+}
+
 static void do_refresh(void)
 {
     /* 开机 8 s 时 WiFi 还没连上，直接拉会 sock<0 并就此停在 ERROR，
@@ -451,6 +470,9 @@ static void do_refresh(void)
     s_count = n;
     s_gen++;
     set_state(MI_CAT_IDLE, "目录已更新");
+    /* 目录先立即可用（占位图标），icon 在后台补齐后再 +gen 触发一次重建 */
+    prefetch_icons();
+    s_gen++;
 }
 
 static void do_install(const char *id)

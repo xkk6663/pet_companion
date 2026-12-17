@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include "esp_heap_caps.h"
+#include "cap_lua.h"          /* S18：官方 display 模块的退出清理垫片 */
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -45,25 +46,20 @@
 #define MI_MAX_SRC        65536
 #define MI_LUA_BUDGET     (256 * 1024)
 #define MI_LUA_BUDGET_CLAW (512 * 1024)  /* 生态包：sprite 常驻 + 多脚本，256K 不够 */
-#define MI_TASK_STACK     (8 * 1024)   /* ★ 2026-12-09：5K 启动生态包时 Stack protection
-                                        *   fault；16K 提前建会挤掉 audio AFE 的内部块（开机崩）；
-                                        *   PSRAM 栈会被字库 flash 读断言拦住。折中 8K，仍是内部
-                                        *   RAM，仍放在 PageManager_Load 之前建（largest≈11K）。 */
+#define MI_TASK_STACK     (12 * 1024)  /* ★ 2026-12-17：必须与 TASK_INT_STATIC(s_mi, 12*1024)
+                                        *   的实际栈尺寸一致！2026-12-10 把静态池加到 12 KB 时漏改了
+                                        *   这个宏，任务实际仍只按 8 KB 创建；简单应用（计时器）能跑，
+                                        *   稍复杂的生成应用（接糖果 2.3 KB 源码）在 Lua 解析阶段就
+                                        *   Stack protection fault（实测栈边界 8056 B）。
+                                        *   仍为内部 RAM（littlefs 读会关 cache，不能放 PSRAM）。 */
 #define MI_TICK_MS        20
 #define MI_MAX_TICK_ERR   3
 #define MI_FIRST_DRAW_MS  2000    /* 首帧屏障上限（例程 wait_frame 同值） */
 #define MI_URL_MAX        512     /* 云端下发的是网关短链，512 足够（曾用 2048，
                                      * 导致 mi_req_t 在 ai_action 的 7KB 栈上溢出） */
 
-/* Lua 计数钩子：只让出 CPU，不改变脚本语义、不抛错误。
- * 生态包（snake_game 等）在自己 while 主循环里长期占住 runtime 任务，
- * 没有让出点会饿死 IDLE0 → task_wdt 复位。 */
-static void lua_tick_yield(lua_State *L, lua_Debug *ar)
-{
-    (void)L;
-    (void)ar;
-    vTaskDelay(1);
-}
+/* Lua 计数钩子（定义在 s_stop_req 声明之后，见下） */
+static void lua_tick_yield(lua_State *L, lua_Debug *ar);
 
 typedef struct {
     char id[65];
@@ -87,8 +83,15 @@ static QueueHandle_t s_req_q;
 static SemaphoreHandle_t s_done;
 static TaskHandle_t s_task;
 /* ★ 2026-12-10：任务改成"静态创建 + 栈放 .bss"，把 8 KB 从堆里挪到链接期
- *   （读 littlefs 会关 cache，栈在 PSRAM 上必断言，所以只能内部）。 */
-TASK_INT_STATIC(s_mi, 8 * 1024);
+ *   （读 littlefs 会关 cache，栈在 PSRAM 上必断言，所以只能内部）。
+ *   2026-12-10 晚（S18 真机验收）：官方 display 后端上线后实测 used=6652 B，
+ *   栈报告给出 need=10240 —— 官方 display 的 DFN1 字库解析 + span 光栅器比旧
+ *   facade 更深，8 KB 只剩 ~1.5 KB 余量。放到 10240。
+ *   2026-12-10 深夜（复验）：8 KB 版实测峰值 8700 B，即旧尺寸**会溢出 508 B**；
+ *   10240 版峰值仍是 8700（余 15%），报表 ×1.5 口径要给到 13312。
+ *   取 12288（12 KB）：峰值 + 41% 余量，比报表口径省 1 KB 内部 RAM —— 内部 RAM
+ *   是这块板子的稀缺资源（启动完成时只剩 ~17 KB），这里不为凑整多占。 */
+TASK_INT_STATIC(s_mi, 12 * 1024);
 static bool         s_stack_psram;
 static mi_req_t s_req;               /* 队列只允许一条，复用同一块内存 */
 static mi_req_t s_install_req;       /* 安装参数暂存（留在 .bss，别占 ai_action 栈） */
@@ -102,6 +105,26 @@ static char s_cur_dir[256];           /* 当前应用目录（SD 可执行根）
 static volatile int s_tick_err;
 static volatile int s_present_cnt;
 static volatile bool s_stop_req;      /* 宿主页面已关 → 下一轮 tick 前回收 VM */
+
+/* Lua 计数钩子：平时只让出 CPU，不改脚本语义。
+ * 生态包（snake_game / neon_strike 等）在自己 while 主循环里长期占住 runtime 任务，
+ * 没有让出点会饿死 IDLE0 → task_wdt 复位。 */
+static void lua_tick_yield(lua_State *L, lua_Debug *ar)
+{
+    (void)ar;
+    /* ★ 2026-12-10 深夜（真机验收）：宿主页已关（用户按 MODE / PageManager_Back）时，
+     *   runtime 的 for(;;) 顶部那句 s_stop_req 检查根本没机会执行 —— 因为脚本自己的
+     *   while 主循环还卡在 lua_pcall 里没返回。neon_strike 这类不自查 app.exit() 的包
+     *   会一直画、一直提交（提交侧此时已被静默丢弃），CPU 白烧，实测把 IDLE0 饿到
+     *   task_wdt 触发、后续 launch 全部 "runtime busy"。
+     *   原来的"停止"其实是靠 present 失败抛 Lua 错误误打误撞实现的 —— 把那条错误
+     *   静默掉之后这个副作用就没了，所以在这里显式 abort：带 "stopped" 字样的错误
+     *   会被 claw 分支识别为正常停止（不打 ERROR、不算 bad_source）。 */
+    if (s_stop_req) {
+        luaL_error(L, "stopped by host");
+    }
+    vTaskDelay(1);
+}
 
 /* ---- 按键输入环形缓冲（单生产者=iot_button 任务，单消费者=miniapp 任务） ----
  * 存成 id | evt<<8，长度 16 足够：应用每 tick（20ms）都能取干净。 */
@@ -130,6 +153,16 @@ static volatile int s_snd_fail;
 void miniapp_runtime_set_exit_cb(void (*cb)(void))
 {
     s_exit_cb = cb;
+}
+
+void miniapp_runtime_request_exit(void)
+{
+    void (*cb)(void) = s_exit_cb;
+    if (cb != NULL) {
+        cb();                   /* 宿主页：置 s_exit_req，下一拍 PageManager_Back */
+        return;
+    }
+    s_stop_req = true;          /* 没有宿主页：下一轮 tick 直接回收 VM */
 }
 
 void miniapp_sound_stats(int *ok, int *fail)
@@ -465,9 +498,29 @@ static void *mi_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
  *  screen.* 绑定
  * ============================================================ */
 
+/* ★ 2026-12-17：screen.* 的坐标/半径/线宽/字号接受任意 Lua 数字并四舍五入成整数。
+ *   原因：生成的游戏常用 float 计算位置（c.y = c.y + vy * dt_ms），Lua 5.4 的
+ *   luaL_checkinteger 遇到 12.34 会直接抛 "number has no integer representation"，
+ *   应用连续 3 个 tick 报错被 teardown，屏幕就停在第一帧（看似卡死/残留）。
+ *   这里改成容错取整，既兼容整数也不再把小数挡在门外。 */
+static int arg_int(lua_State *L, int idx)
+{
+    lua_Number v = luaL_checknumber(L, idx);
+    return (int)(v >= 0 ? v + 0.5 : v - 0.5);
+}
+
+static int arg_optint(lua_State *L, int idx, int def)
+{
+    if (lua_isnoneornil(L, idx)) {
+        return def;
+    }
+    lua_Number v = luaL_checknumber(L, idx);
+    return (int)(v >= 0 ? v + 0.5 : v - 0.5);
+}
+
 static uint32_t arg_color(lua_State *L, int idx)
 {
-    return (uint32_t)luaL_checkinteger(L, idx) & 0xFFFFFFu;
+    return (uint32_t)arg_int(L, idx) & 0xFFFFFFu;
 }
 
 static int l_scr_begin(lua_State *L)
@@ -479,41 +532,41 @@ static int l_scr_begin(lua_State *L)
 
 static int l_scr_rect(lua_State *L)
 {
-    miniapp_screen_rect((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
-                        (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+    miniapp_screen_rect(arg_int(L, 1), arg_int(L, 2),
+                        arg_int(L, 3), arg_int(L, 4),
                         arg_color(L, 5));
     return 0;
 }
 
 static int l_scr_circle(lua_State *L)
 {
-    miniapp_screen_circle((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
-                          (int)luaL_checkinteger(L, 3), arg_color(L, 4));
+    miniapp_screen_circle(arg_int(L, 1), arg_int(L, 2),
+                          arg_int(L, 3), arg_color(L, 4));
     return 0;
 }
 
 static int l_scr_line(lua_State *L)
 {
-    int w = (int)luaL_optinteger(L, 6, 1);
-    miniapp_screen_line((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
-                        (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+    int w = arg_optint(L, 6, 1);
+    miniapp_screen_line(arg_int(L, 1), arg_int(L, 2),
+                        arg_int(L, 3), arg_int(L, 4),
                         arg_color(L, 5), w);
     return 0;
 }
 
 static int l_scr_arc(lua_State *L)
 {
-    int w = (int)luaL_optinteger(L, 7, 1);
-    miniapp_screen_arc((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
-                       (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
-                       (int)luaL_checkinteger(L, 5), arg_color(L, 6), w);
+    int w = arg_optint(L, 7, 1);
+    miniapp_screen_arc(arg_int(L, 1), arg_int(L, 2),
+                       arg_int(L, 3), arg_int(L, 4),
+                       arg_int(L, 5), arg_color(L, 6), w);
     return 0;
 }
 
 static int l_scr_text(lua_State *L)
 {
-    int n = miniapp_screen_text((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
-                                luaL_checkstring(L, 3), (int)luaL_optinteger(L, 4, 14),
+    int n = miniapp_screen_text(arg_int(L, 1), arg_int(L, 2),
+                                luaL_checkstring(L, 3), arg_optint(L, 4, 14),
                                 arg_color(L, 5));
     lua_pushinteger(L, n);
     return 1;
@@ -855,6 +908,11 @@ static bool md5_matches(const uint8_t *buf, int len, const char *want)
 static void vm_teardown_locked(void)
 {
     if (s_L != NULL) {
+        /* ★ S18：官方 display 模块的 `<close>`/会话不靠 GC 兜底 ——
+         *   先跑它注册的退出清理（release screen → 解除 RAW 冻结），
+         *   再 lua_close。否则下次进应用会撞 `display already open`、
+         *   主 UI 也可能卡在 LVGL 冻结态。 */
+        mi_cap_lua_run_exit_cleanup(s_L);
         lua_close(s_L);
         s_L = NULL;
     }
@@ -1021,6 +1079,9 @@ static const char *vm_build_ex(const mi_req_t *r, const uint8_t *src, int len,
                 ESP_LOGE(TAG, "claw loop failed: %s", msg != NULL ? msg : "?");
             }
         }
+        /* ★ S18：生态包退出时先把 display 会话收掉（解除 RAW 冻结 + 归还面板 fb），
+         *   否则主 UI 会一直停在冻结态 / 下次进应用报 display already open。 */
+        mi_cap_lua_run_exit_cleanup(L);
         lua_close(L);
         s_claw_mode = false;
         s_cur_id[0] = '\0';

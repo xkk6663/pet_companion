@@ -1,3 +1,30 @@
+## ============================================================================
+##  S18：小应用显示后端二选一（编译期）
+##    y = 官方 lua_module_display（span 光栅器 + 面板 fb 零拷贝）
+##    n = 旧的 mi_display.c 兼容 facade（LVGL 图元回放，3~6 fps）
+##  两者都定义 luaopen_display，必须只编一个，否则符号冲突。
+## ============================================================================
+set(MI_DISPLAY_SRCS
+    ## RAW 上屏通道 + display_service 子集 + cap_lua 垫片：两种后端共用
+    "middleware/miniapp/display_port/mi_disp_rawp.c"
+    "middleware/miniapp/display_port/mi_disp_service.c"
+    "middleware/miniapp/display_port/mi_cap_lua.c")
+if(CONFIG_MI_DISPLAY_BACKEND_OFFICIAL)
+    list(APPEND MI_DISPLAY_SRCS
+        ## ---- 官方源码（原样拷贝，只打了 display_core 的 external_fb patch）----
+        "middleware/miniapp/display/display_color.c"
+        "middleware/miniapp/display/display_dirty.c"
+        "middleware/miniapp/display/display_raster.c"
+        "middleware/miniapp/display/display_text.c"
+        "middleware/miniapp/display/display_bitmap.c"
+        "middleware/miniapp/display/display_core.c"
+        "middleware/miniapp/display/lua_module_display.c"
+        ## ---- lua_module_image 桩：screen:image() 一期 not supported（S18 D2）----
+        "middleware/miniapp/display_port/mi_lua_image.c")
+else()
+    list(APPEND MI_DISPLAY_SRCS "middleware/miniapp/mi_display.c")
+endif()
+
 idf_component_register(SRCS
                         "app/main.c"
                         ## ---- L1 平台层（换板/换屏唯一入口；只此一处认识板级包）----
@@ -39,7 +66,7 @@ idf_component_register(SRCS
                         "middleware/miniapp/miniapp_store.c"
                         ## ---- S17：生态包（claw 运行时）—— DFN 字体 / display facade / 模块层 / 商店 / 图标 ----
                         "middleware/miniapp/mi_dfn.c"
-                        "middleware/miniapp/mi_display.c"
+                        ${MI_DISPLAY_SRCS}
                         "middleware/miniapp/mi_modules.c"
                         "middleware/miniapp/miniapp_catalog.c"
                         "middleware/miniapp/miniapp_icon.c"
@@ -137,6 +164,10 @@ idf_component_register(SRCS
                                     "middleware/face_db"
                                     "middleware/camera"
                                     "middleware/miniapp"
+                                    ## ---- S18：官方 display 源码 + 适配层头文件 ----
+                                    "middleware/miniapp/display"
+                                    "middleware/miniapp/display_port"
+                                    "middleware/miniapp/display_port/include"
                       ## ---- §74：管理端单页 HTML 内嵌（符号 _binary_index_html_*）----
                       EMBED_FILES "web/index.html"
                                      ## ★ 内置 4 个 app 的 64×64 封面（符号 _binary_icon_<id>_jpg_*）
@@ -174,6 +205,8 @@ idf_component_register(SRCS
                                     media_lib_sal gmf_core gmf_audio gmf_io
                                     ## ---- S12 M1：Lua 5.4.4 VM（components/lua 本地组件）----
                                     lua
+                                    ## ---- S18：官方 display_text 只要 24 号内置 ASCII 字库 ----
+                                    esp_painter
                                     ## ---- P0：自研可复用组件（可独立拖入其它工程）----
                                     mcu_avi_mjpeg mcu_breath_sync mcu_text_paging
                                     mcu_rgb565_bmp mcu_ringbuf mcu_static_pool

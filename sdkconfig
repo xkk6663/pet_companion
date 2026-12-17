@@ -1286,6 +1286,13 @@ CONFIG_PET_MP_RATE_CVT_ENABLE=y
 # end of 音频链路 / Audio Pipeline（受控配置）
 
 #
+# 小应用显示后端 / Miniapp Display Backend（S18 移植开关）
+#
+# default:
+CONFIG_MI_DISPLAY_BACKEND_OFFICIAL=y
+# end of 小应用显示后端 / Miniapp Display Backend（S18 移植开关）
+
+#
 # ESP Speech Recognition
 #
 # default:
@@ -4943,6 +4950,38 @@ CONFIG_LITTLEFS_ASSERTS=y
 # default:
 # CONFIG_LITTLEFS_WDT_RESET is not set
 # end of LittleFS
+
+#
+# ESP Painter
+#
+# default:
+CONFIG_ESP_PAINTER_FORMAT_SIZE_MAX=128
+
+#
+# Fonts
+#
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_12 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_16 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_20 is not set
+# default:
+CONFIG_ESP_PAINTER_BASIC_FONT_24=y
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_28 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_32 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_36 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_40 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_44 is not set
+# default:
+# CONFIG_ESP_PAINTER_BASIC_FONT_48 is not set
+# end of Fonts
+# end of ESP Painter
 
 #
 # Xiaozhi Assistant

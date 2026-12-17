@@ -62,12 +62,14 @@
 /* ★ S12 M2-2: /api/miniapp 系列自检端点 */
 #include "cJSON.h"
 #include "middleware/miniapp/miniapp_runtime.h"
+#include "ui/page_miniapp.h"
 #include "middleware/miniapp/miniapp_store.h"
 #include "middleware/miniapp/miniapp_catalog.h"
 #include "middleware/ai/xiaozhi_service.h"          /* ★ S9 §3.5：/api/media/play、状态 */
 #include "middleware/ai/ws_client.h"                /* ★ S9 §3.5：状态里的链路信息 */
 #include "ui/tab_video.h"                           /* ★ 远程监控：让出设备端相机（内部持 disp_lock） */
 #include "ui/page_main.h"                            /* /api/ui/tab：调试切页 */
+#include "platform/port_display.h"                   /* /api/ui/touch：手势注入 */
 #include "ui/overlay_manager.h"                      /* /api/ui/pet：调试开关桌宠面板 */
 
 static const char *TAG = "WEB";
@@ -2100,7 +2102,10 @@ static esp_err_t handler_api_miniapp_key(httpd_req_t *req)
     if (miniapp_runtime_current_id()[0] == '\0') {
         return send_json(req, "{\"ok\":0,\"error\":\"no_app\"}");
     }
-    miniapp_input_push(k, e);
+    /* ★ 2026-12-11：必须走 page_miniapp_key_inject()，不能直接 miniapp_input_push()。
+     *   后者绕过 page_miniapp 的 key_cb，把"MODE = 统一退出"这段拦截整段跳过 ——
+     *   表现就是局域网按 MODE 应用不退出（串口 key 命令早就踩过同一个坑）。 */
+    page_miniapp_key_inject(k, e);
     int keys = 0, touches = 0;
     miniapp_input_stats(&keys, &touches);
     char body[96];
@@ -2171,6 +2176,54 @@ static esp_err_t handler_api_ui_tab(httpd_req_t *req)
     return send_json(req, "{\"ok\":1}");
 }
 
+
+/* ★ 自检：往普通 LVGL 页面注入一次触摸手势（点击或拖动）
+ *   GET /api/ui/touch?x=400&y=300                 原地点击
+ *   GET /api/ui/touch?x0=400&y0=400&x1=400&y1=200&steps=12   从下往上滑
+ * 走的是 indev 读回调注入，所以对商店、设置这类普通页面同样有效
+ * （/api/miniapp/touch 只作用于小应用）。 */
+static esp_err_t handler_api_ui_touch(httpd_req_t *req)
+{
+    log_req(req, "ui/touch");
+    char q[160] = { 0 };
+    char v[12];
+    int x0 = -1, y0 = -1, x1 = -1, y1 = -1, steps = 0;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "x", v, sizeof(v)) == ESP_OK) {
+            x0 = x1 = atoi(v);
+        }
+        if (httpd_query_key_value(q, "y", v, sizeof(v)) == ESP_OK) {
+            y0 = y1 = atoi(v);
+        }
+        if (httpd_query_key_value(q, "x0", v, sizeof(v)) == ESP_OK) {
+            x0 = atoi(v);
+        }
+        if (httpd_query_key_value(q, "y0", v, sizeof(v)) == ESP_OK) {
+            y0 = atoi(v);
+        }
+        if (httpd_query_key_value(q, "x1", v, sizeof(v)) == ESP_OK) {
+            x1 = atoi(v);
+        }
+        if (httpd_query_key_value(q, "y1", v, sizeof(v)) == ESP_OK) {
+            y1 = atoi(v);
+        }
+        if (httpd_query_key_value(q, "steps", v, sizeof(v)) == ESP_OK) {
+            steps = atoi(v);
+        }
+    }
+    if (x0 < 0 || y0 < 0 || x1 < 0 || y1 < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":0,\"error\":\"bad_point\"}");
+    }
+    if (disp_touch_gesture_busy()) {
+        return send_json(req, "{\"ok\":0,\"error\":\"busy\"}");
+    }
+    disp_touch_gesture(x0, y0, x1, y1, steps);
+    char out[128];
+    snprintf(out, sizeof(out), "{\"ok\":1,\"from\":[%d,%d],\"to\":[%d,%d],\"steps\":%d}",
+             x0, y0, x1, y1, steps);
+    return send_json(req, out);
+}
 
 /* ★ 自检：开关桌宠面板（截图/远程调试用；等价按一下 SET）
  *   GET /api/ui/pet?open=1 或 open=0 —— 必须投到 LVGL 线程 */
@@ -2534,6 +2587,7 @@ static const httpd_uri_t s_uris[] = {
     { .uri = "/api/apps/store/install",   .method = HTTP_POST, .handler = handler_api_apps_store_install,   .user_ctx = NULL },
     { .uri = "/api/apps/store/status",    .method = HTTP_GET,  .handler = handler_api_apps_store_status,    .user_ctx = NULL },
     { .uri = "/api/ui/tab",          .method = HTTP_GET,    .handler = handler_api_ui_tab,        .user_ctx = NULL },
+    { .uri = "/api/ui/touch",        .method = HTTP_GET,    .handler = handler_api_ui_touch,      .user_ctx = NULL },
     { .uri = "/api/ui/pet",          .method = HTTP_GET,    .handler = handler_api_ui_pet,        .user_ctx = NULL },
 };
 

@@ -1132,6 +1132,9 @@ static bool commit_root(const char *id, const char *root, char *err, size_t err_
     if (strcmp(root, MI_STORE_ROOT) == 0) {
         sd_backup_pkg(id);
     }
+    /* ★ 2026-12-17：通知 APPS 页重新扫描，否则新装应用（云端下发/商店安装）
+     *   要等用户切一次 tab 才会出现在列表里。 */
+    mi_store_notify_changed();
     return true;
 }
 

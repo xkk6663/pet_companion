@@ -22,13 +22,19 @@
     "type": "int",
     "default": 8192,
     "slider": {"min": 1024, "max": 65536, "step": 1024},
-    "hint": "固件硬上限 64KB；8000 字节已足够写一个带界面的小应用，越小成功率越高"
+    "hint": "固件硬上限 64KB；8KB 已足够写一个带界面的小应用，越小成功率越高"
   },
   "deploy_timeout": {
     "description": "等设备回执的超时（秒）",
     "type": "int",
     "default": 60,
     "slider": {"min": 20, "max": 180, "step": 10},
-    "hint": "设备要下载源码、验 MD5、起候选 VM、提交首帧，留足时间"
+    "hint": "设备要逐文件下载 App 包、校验、编译候选 VM 并提交首帧，留足时间"
+  },
+  "use_app_package": {
+    "description": "使用 v2 官方 App 包格式（/apps/deploy → miniapp_apps_install）",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启；仅当固件缺少 miniapp_apps_install 时关闭，回退单文件 /miniapp/deploy"
   }
 }

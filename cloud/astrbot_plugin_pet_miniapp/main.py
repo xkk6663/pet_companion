@@ -1,34 +1,47 @@
 # -*- coding: utf-8 -*-
 """一句话生成小应用（astrbot_plugin_pet_miniapp）
 
-链路：
+链路（v2 官方 App 包，默认）：
 
     用户："给桌宠做个番茄钟"
         │
-    LLM ──pet_miniapp_build──> 本插件（校验、拼 payload）
+    LLM ──pet_miniapp_build──> 本插件（静态预检、自动绘制 64x64 封面、拼 payload）
         │
-        └─> POST 网关 /miniapp/deploy {session_id,id,version,name,code}
-                │  ① 落盘 static/miniapps/<id>-<ver>.lua，算 MD5
-                │  ② 下发 action miniapp_install {url,size,hash,...}
+        └─> POST 网关 /apps/deploy {session_id,id,version,name,files[],timeout}
+                │  ① 落盘 static/apps/<id>/{launcher.json,scripts/,assets/icon.jpg,_metadata.json}
+                │  ② 下发 action miniapp_apps_install {id,version,name,base_url,size}
                 ▼
-            设备 ai_miniapp.c 下载 → 验长度+MD5 → 候选 VM 跑 on_start/on_tick
-                │
+            设备 miniapp_runtime.c 拉清单 → 逐文件下载到 staging → 校验 + 候选 VM
+                │  编译通过后原子切换 /littlefs/apps/<id> 并自动启动
             设备回执 ──> 网关 ──> 本插件 ──> 一句话交回模型
+
+模型只写 scripts/main.lua；launcher.json、_metadata.json 与封面 assets/icon.jpg
+都由云端生成（封面 64x64 JPEG，满足固件图标解码缓冲上限）。
+配置 use_app_package=false 时回退旧版 /miniapp/deploy（单文件 + miniapp_install）。
 
 设计边界：
   · 插件**不**直接连设备（设备在 NAT 后），只打网关；
   · 生成质量的关键不在代码模板，而在 TOOL_DESC 里的 Lua 接口速查表 ——
     模型看不到固件，只能照这张表写；
-  · 设备回 runtime_not_enabled / bad_hash 时必须原样转述，不许被模型圆成"装好了"。
+  · 设备回 bad_source / no_frame / runtime_not_enabled / unsupported_module 等
+    原因时必须原样转述，不许被模型圆成"装好了"。
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import io
 import json
 import re
 import urllib.error
 import urllib.request
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:  # noqa: BLE001
+    Image = ImageDraw = ImageFont = None
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -76,8 +89,9 @@ app.exit()                            退出应用到主界面（MODE 键里调�
          ★ 不要写 local function on_tick / local function on_start —— local 不可见，等于没定义。
 
 包格式：设备按 ESP-Claw 官方 App 包（launcher.json + scripts/ + assets/）安装。
-        云端会自动生成 launcher.json（entry=scripts/main.lua、display_name、catalog），
-        **你只写这一段 Lua 源码**，不要自己写 launcher.json / _metadata.json，也不要写 require 多文件。
+        云端会自动生成 launcher.json（entry=scripts/main.lua、display_name、catalog）
+        并自动绘制 64x64 应用封面 assets/icon.jpg（图标直接取自 name 首字或你传的 cover）。
+        **你只写这一段 Lua 源码**，不要自己写 launcher.json / _metadata.json / 图片，也不要写 require 多文件。
         ★ require 在设备上是关闭的：写了 require("lvgl") 这类，设备会在**安装阶段**直接拒绝
           （回执 unsupported_module:lvgl）。需要图形能力就用上面的 screen.*，不要引入任何模块。
 
@@ -107,11 +121,16 @@ TOOL_DESC = f"""\
    VOL-/VOL+ 是系统音量、不参与玩法；
 6) 触摸优先：滑动 >=30~40px 立即响应（别等抬手），点屏不做暂停；
 7) 画面里不写操作说明文字（说明归 APPS 页/语音）；只留必要 HUD（分数/生命/PAUSED/GAME OVER）；
+7.1) **传给 screen.* 的坐标/宽高/半径/字号/线宽请用整数**：浮点位置用 math.floor(x+0.5) 取整；
+     例如 screen.circle(math.floor(c.x+0.5), math.floor(c.y+0.5), 14, color)；
+     设备端已容错取整，但整数坐标最稳且行为一致；
 8) 代码精简：建议 <=8KB；图元 <=128/帧、文本 <=40 条/帧、单条 <=127B；
 9) 中文直接写 UTF-8 字符串；整个源码不要 Markdown 围栏、不要 BOM；
 10) 音效稀疏：吃到/合并/击中 45~70ms 高音，失败 300~450ms 低音，两次至少隔 50ms；
 11) 布局留在 800x480 内，四周至少 8px 安全边；
-12) 装好后设备会自己切到这个应用；用户回主界面后可在 APPS 列表里再启动/删除。
+12) 装好后设备会自己切到这个应用；用户回主界面后可在 APPS 列表里再启动/删除；
+13) 应用封面由云端自动生成（64x64 的 assets/icon.jpg，显示在 APPS 列表与商店/管理页）；
+    可传 cover 指定封面上的 1 个主题字（如 糖 / 钟 / 蛇 / 算），不传自动取 name 首字；不要自己写画图/图片代码。
 
 API 速查表：
 {LUA_SDK}
@@ -129,6 +148,9 @@ TOOL_ARGS = [
      "description": "版本号，字母数字/./_/-，≤16 位；不填用 v1"},
     {"type": "string", "name": "description",
      "description": "一句话说明这个应用做什么（会写进 launcher.json 的 catalog，用于生态商店和列表页），≤60 字"},
+    {"type": "string", "name": "cover",
+     "description": "可选：应用封面上的一枚主字/符号（1 个字符，如 糖 / 钟 / 蛇 / 算）；不填自动取 name 首字。"
+                    "云端会据此自动绘制 64x64 的 assets/icon.jpg 并写入 launcher.json，无需生成图片"},
 ]
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -140,15 +162,24 @@ TRIGGER_WORDS = ("小应用", "应用", "小程序", "做个", "生成", "写个
 
 # 设备回执 → 给模型看的人话（关键：不许把它圆成"装好了"）
 REASON_MAP = {
-    "runtime_not_enabled": "设备已收到并校验了源码，但固件里的 Lua 运行时还没启用（M1 未落地），"
-                           "现在**没有**真正跑起来。请如实告诉用户：代码写好了、设备也收到了，"
-                           "差固件侧运行时，等烧了 M1 的固件再试。",
-    "bad_hash": "设备下载到的源码 MD5 与下发值不一致（多半是下载被截断），旧应用保持不变。",
-    "bad_size": "设备拉到的源码长度不对，安装中止，旧应用保持不变。",
+    "runtime_not_enabled": "设备已收到并校验了源码，但固件里的 Lua 运行时未启用，"
+                           "现在**没有**真正跑起来。旧应用保持不变，请确认固件版本后重试。",
+    "bad_hash": "设备下载到的文件 MD5 与清单不一致（多半是下载被截断），旧应用保持不变。",
+    "bad_size": "设备拉到的文件长度与清单不一致，安装中止，旧应用保持不变。",
     "too_large": "源码超过设备上限（64KB），已拒绝，旧应用保持不变。",
-    "http_fail": "设备下载源码失败（网络或网关地址不可达），旧应用保持不变。",
+    "pkg_too_large": "整包超过设备上限（96KB），已拒绝，旧应用保持不变；请精简代码或资源后重试。",
+    "http_fail": "设备下载包文件失败（网络或网关地址不可达），旧应用保持不变。",
+    "no_len": "设备下载响应缺少长度信息，安装中止，旧应用保持不变。",
     "bad_source": "Lua 编译失败（语法错误），设备已回滚，旧应用保持不变。请按速查表修正后重试。",
-    # ---- v2 目录包（apps_install）----
+    "no_frame": "Lua 编译通过，但 on_tick 没有提交第一帧（缺少 screen.begin()…screen.present()，"
+                "或首个 tick 被延迟刷新逻辑挡住），设备已回滚，旧应用保持不变。请把刷新累加器初值设大，"
+                "在第一个 on_tick 里立刻画一帧并 present。",
+    "no_display": "设备显示当前不可用，无法打开小应用；旧应用保持不变。",
+    "not_found": "设备仓库里找不到这个应用（可能已被删除），旧应用保持不变。",
+    "busy": "设备正在处理另一个小应用安装/启动，请稍后重试。",
+    "timeout": "设备安装超时（下载、编译或首帧提交过慢），结果未确认，请稍后重试。",
+    "oom": "设备内存不足，安装中止，旧应用保持不变；请精简代码/资源后重试。",
+    # ---- v2 目录包（miniapp_apps_install）----
     "bad_manifest": "设备取不到或读不懂包清单 _metadata.json（可能网关地址不可达/包没发布成功），"
                     "旧应用保持不变。",
     "bad_files": "包清单里的文件路径非法或文件数量超限，设备拒绝安装，旧应用保持不变。",
@@ -158,7 +189,6 @@ REASON_MAP = {
     "manifest_invalid": "launcher.json 不是合法 JSON，设备拒绝安装。",
     "entry_missing": "launcher.json 里的 entry 在包里找不到，设备拒绝安装。",
     "pkg_write": "设备写 staging 目录失败（多半是 littlefs 空间不足），旧应用保持不变。",
-    "pkg_bad_size": "整包超过设备上限（96KB）或包内文件为空，已拒绝。",
     "bad_pkg": "设备校验包结构失败，已拒绝，旧应用保持不变。",
     # ---- 能力预检（生态互通用）----
     "unsupported_module": "这个包依赖本机没有的模块（生态包里常见 lvgl / storage / json / thread），"
@@ -166,6 +196,137 @@ REASON_MAP = {
     "require_style": "这个包用 require(...) 加载模块，本机不开放 require 加载，设备在安装阶段就拒绝。"
                      "把 require 那一行删掉、直接用全局变量即可。",
 }
+
+_REQUIRE_RE = re.compile(r"(^|[^\w.])require\s*\(")
+_BANNED_NS_RE = re.compile(r"(^|[^\w.])(io|os|debug|package|coroutine)\s*\.")
+_LOCAL_TICK_RE = re.compile(r"(?m)^\s*local\s+function\s+on_tick\s*\(")
+_GLOBAL_TICK_RE = re.compile(r"(?m)^\s*function\s+on_tick\s*\(")
+
+
+def _precheck_code(code: str) -> str:
+    """在调用网关之前做便宜的静态检查，把可预见的设备侧拒绝挡在云端。
+
+    只做确定性的结构性检查（避免误杀正常代码）；返回非空字符串表示需要模型修正。
+    """
+    if _LOCAL_TICK_RE.search(code):
+        return ("on_tick 写成了 local function on_tick（局部函数，运行时的全局查找看不到）；"
+                "请去掉 local，改成全局的 function on_tick(dt)。")
+    if not _GLOBAL_TICK_RE.search(code):
+        return "缺少全局 function on_tick(dt)；每帧刷新逻辑必须定义在这个全局函数里。"
+    if _REQUIRE_RE.search(code):
+        return ("源码里出现了 require(...)：设备不开放 require 加载，只提供 screen/input/touch/sound/app "
+                "全局 API；请删掉 require 并直接用这些全局 API 重写。")
+    m = _BANNED_NS_RE.search(code)
+    if m:
+        return (f"源码里用了禁用的模块 {m.group(2)}.*：设备沙箱不提供 io/os/debug/package/coroutine；"
+                "请只用速查表里的 screen/input/touch/sound/app API 和 Lua 基础库（math/string/table/utf8）。")
+    if "screen.begin" not in code or "screen.present" not in code:
+        return ("缺少 screen.begin()/screen.present() 配对；必须在 on_tick 里成对调用，"
+                "否则首帧无法提交（设备会回 no_frame）。")
+    return ""
+
+
+_COVER_THEMES = [
+    (("糖", "candy", "甜", "果", "蛋糕", "dessert"), (255, 107, 129), (255, 184, 107)),
+    (("贪吃", "蛇", "snake"), (16, 185, 129), (134, 239, 172)),
+    (("2048", "数独", "数字", "棋", "牌", "拼图"), (245, 158, 11), (253, 230, 138)),
+    (("打砖", "breakout", "砖", "弹球"), (59, 130, 246), (34, 211, 238)),
+    (("计时", "倒计时", "时钟", "钟", "番茄", "timer", "clock"), (99, 102, 241), (192, 132, 252)),
+    (("音乐", "钢琴", "节拍", "歌", "music", "piano"), (236, 72, 153), (251, 113, 133)),
+    (("天气", "日历", "温度", "晴", "weather"), (14, 165, 233), (56, 189, 248)),
+    (("计算", "工具", "清单", "待办", "备忘", "便签", "记数"), (20, 184, 166), (94, 234, 212)),
+    (("游戏", "接", "飞", "跳", "跑", "射", "战", "迷", "鸟", "龙", "猫", "鱼", "game"), (249, 115, 22), (251, 191, 36)),
+]
+_COVER_DEFAULT = [
+    ((59, 130, 246), (139, 92, 246)),
+    ((14, 165, 233), (34, 211, 238)),
+    ((236, 72, 153), (251, 146, 60)),
+    ((16, 185, 129), (56, 189, 248)),
+    ((124, 58, 237), (236, 72, 153)),
+]
+_COVER_FONTS = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def _cover_theme(name: str, app_id: str):
+    key = (name + " " + app_id).lower()
+    for words, c1, c2 in _COVER_THEMES:
+        if any(w in key for w in words):
+            return c1, c2
+    idx = int(hashlib.md5((name or app_id).encode("utf-8")).hexdigest()[:8], 16) % len(_COVER_DEFAULT)
+    return _COVER_DEFAULT[idx]
+
+
+def _load_cover_font(size: int):
+    if ImageFont is None:
+        return None
+    for path in _COVER_FONTS:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _make_cover(name: str, app_id: str, glyph: str = "") -> bytes | None:
+    """云端绘制 64x64 应用封面 JPEG（assets/icon.jpg），不依赖外部图片服务。
+
+    设备端 miniapp_icon.c 只按 64x64 展示且解码缓冲上限为 64*64*8（RGB888 最多
+    约 104x104），因此这里先 128x128 超采样绘制，再 LANCZOS 缩到 64x64 输出，
+    既清晰又能被固件稳定解码。
+    """
+    if Image is None:
+        return None
+    # 1) 主字：优先用模型给的 cover（限制 1 字符），否则取应用名首字；剔除 emoji/空白
+    g = str(glyph or "").strip()
+    if not g:
+        g = (name or app_id or "A").strip()[:1]
+    chars = [ch for ch in g if ch.strip() and ord(ch) <= 0xFFFF and not (0x1F000 <= ord(ch) <= 0x1FAFF)]
+    g = (chars[0] if chars else (name or app_id or "A").strip()[:1]) or "A"
+    c1, c2 = _cover_theme(name, app_id)
+    W = H = 128
+    img = Image.new("RGB", (W, H), c1)
+    px = img.load()
+    # 2) 对角/纵向渐变底
+    for y in range(H):
+        for x in range(W):
+            t = min(1.0, max(0.0, (x * 0.35 + y * 0.65) / (W * 0.35 + H * 0.65)))
+            px[x, y] = (
+                int(c1[0] + (c2[0] - c1[0]) * t),
+                int(c1[1] + (c2[1] - c1[1]) * t),
+                int(c1[2] + (c2[2] - c1[2]) * t),
+            )
+    # 3) 半透明装饰圆与高光
+    over = Image.new("RGBA", (W, H), (255, 255, 255, 0))
+    dr = ImageDraw.Draw(over)
+    dr.ellipse((76, -34, 164, 54), fill=(255, 255, 255, 46))
+    dr.ellipse((-42, 78, 52, 172), fill=(255, 255, 255, 34))
+    dr.ellipse((96, 92, 120, 116), fill=(255, 255, 255, 58))
+    dr.ellipse((16, 14, 32, 30), fill=(255, 255, 255, 72))
+    dr.rounded_rectangle((3, 3, W - 4, H - 4), radius=26, outline=(255, 255, 255, 64), width=2)
+    img = Image.alpha_composite(img.convert("RGBA"), over).convert("RGB")
+    # 4) 居中主字（带轻微投影）
+    dr = ImageDraw.Draw(img)
+    font = _load_cover_font(82 if ord(g) > 127 else 78)
+    if font is None:
+        font = ImageFont.load_default() if ImageFont is not None else None
+    if font is not None:
+        bbox = dr.textbbox((0, 0), g, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        tx = (W - tw) / 2 - bbox[0]
+        ty = (H - th) / 2 - bbox[1] - 2
+        # 投影
+        dr.text((tx + 2, ty + 3), g, font=font, fill=(30, 22, 40))
+        dr.text((tx, ty), g, font=font, fill=(255, 255, 255))
+        # 底部一道短高光
+        dr.rounded_rectangle((W / 2 - 14, 104, W / 2 + 14, 108), radius=2, fill=(255, 255, 255))
+    img = img.resize((64, 64), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=90, optimize=True, progressive=False, subsampling=0)
+    return buf.getvalue()
 
 
 def _req_json(method: str, path: str, payload: dict | None = None, timeout: float = 20):
@@ -322,7 +483,7 @@ class PetMiniapp(Star):
         """中文名 → 稳定的 ascii id（同名同 id，重复生成会覆盖而不是堆一堆）。"""
         base = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
         if not base:
-            base = "app-" + "".join(f"{ord(c):x}" for c in (name or "x"))[:12]
+            base = "app-" + hashlib.md5((name or "x").encode("utf-8")).hexdigest()[:8]
         return base[:48]
 
     # ---------------------------------------------------------------- 工具入口
@@ -337,23 +498,30 @@ class PetMiniapp(Star):
         code = kwargs.get("code")
         if isinstance(code, list):          # 有些模型会把多行拆成数组
             code = "\n".join(str(x) for x in code)
-        code = str(code or "")
-        # 容忍模型加 Markdown 围栏
-        code = re.sub(r"^\s*```[a-zA-Z]*\n", "", code)
-        code = re.sub(r"\n```\s*$", "", code)
-        name = str(kwargs.get("name") or "小应用").strip()[:24]
+        code = str(code or "").lstrip("\ufeff")
+        # 容忍模型加 Markdown 围栏（含 ```lua / ```Lua 以及首尾空白）
+        code = re.sub(r"^\s*```[a-zA-Z0-9_-]*\s*\n?", "", code)
+        code = re.sub(r"\n?```\s*$", "", code)
+        code = code.strip() + "\n"
+        name = str(kwargs.get("name") or "小应用").strip()[:24] or "小应用"
         app_id = str(kwargs.get("id") or "").strip().lower() or self._auto_id(name)
         version = str(kwargs.get("version") or "v1").strip() or "v1"
 
         if not code.strip():
             return json.dumps({"ok": False, "reason": "code 为空，没有生成可执行代码"},
                               ensure_ascii=False)
-        if len(code.encode("utf-8")) > self.max_bytes:
+        code_bytes = len(code.encode("utf-8"))
+        if code_bytes > self.max_bytes:
             return json.dumps({
                 "ok": False,
-                "reason": f"生成的源码 {len(code.encode('utf-8'))} B 超过上限 {self.max_bytes} B，"
+                "reason": f"生成的源码 {code_bytes} B 超过上限 {self.max_bytes} B，"
                           f"请精简后重写（不要拆成多次安装）",
             }, ensure_ascii=False)
+        pre_err = _precheck_code(code)
+        if pre_err:
+            logger.warning(f"[pet_miniapp] 预检拒绝 {app_id}: {pre_err[:120]}")
+            return json.dumps({"ok": False, "reason": "预检未通过（尚未下发到设备）：" + pre_err},
+                              ensure_ascii=False)
         if not _ID_OK.match(app_id):
             app_id = self._auto_id(name)
         if not _VER_OK.match(version):
@@ -367,11 +535,23 @@ class PetMiniapp(Star):
                           "或在插件配置里填 default_session_id；不要据此断定用户没在设备跟前。",
             }, ensure_ascii=False)
 
+        # 云端顺手生成应用封面（assets/icon.jpg），随包发布并写入 launcher.json.icon
+        cover_bytes = None
+        if self.use_app_package and Image is not None:
+            try:
+                cover_bytes = _make_cover(name, app_id, str(kwargs.get("cover") or ""))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[pet_miniapp] 生成封面失败（不阻断安装）: {e}")
+        files = [{"path": "scripts/main.lua", "text": code}]
+        if cover_bytes:
+            files.append({"path": "assets/icon.jpg",
+                          "base64": base64.b64encode(cover_bytes).decode("ascii")})
+            logger.info(f"[pet_miniapp] 自动封面 {app_id}: {len(cover_bytes)} B (assets/icon.jpg)")
         payload = {"session_id": sid, "id": app_id, "version": version,
                    "name": name,
                    "description": str(kwargs.get("description") or "").strip()[:120] or f"{name}：Lua 小应用",
                    "code": code,
-                   "files": [{"path": "scripts/main.lua", "text": code}],
+                   "files": files,
                    "timeout": self.deploy_timeout}
         path = "/apps/deploy" if self.use_app_package else "/miniapp/deploy"
         try:
@@ -397,6 +577,11 @@ class PetMiniapp(Star):
             return json.dumps({"ok": False, "reason": "桌宠设备当前没连上网关（没上电或 Wi-Fi 断了），"
                                                       "源码已存到网关但没下发"},
                               ensure_ascii=False)
+        if res.get("reason") == "device_no_app_package":
+            return json.dumps({"ok": False, "reason": "设备固件不支持 v2 应用包安装（缺少 "
+                                                      "miniapp_apps_install 工具），源码已发布到网关但"
+                                                      "没有下发；请先升级设备固件。"},
+                              ensure_ascii=False)
         data = str(res.get("data") or "")
         dev_reason = ""
         try:
@@ -416,13 +601,15 @@ class PetMiniapp(Star):
                          "设备在安装阶段就拒绝了，旧应用保持不变；要用得改成 screen/input/touch/sound API。")
         if not human and dev_reason.startswith("commit_"):
             human = f"设备切换包目录失败（{dev_reason}），旧应用保持不变。"
-        out = {"ok": ok, "app": {"id": app_id, "name": name, "version": version},
+        out = {"ok": ok, "app": {"id": app_id, "name": name, "version": version,
+                                "cover": "assets/icon.jpg" if cover_bytes else ""},
                "device": sid,
                "url": (res.get("published") or {}).get("package_url")
                       or (res.get("published") or {}).get("url", ""),
                "device_said": data[:300]}
         if ok:
-            out["message"] = f"已装到设备并跑起来了：{name}（{app_id} / {version}）"
+            out["message"] = (f"已装到设备并跑起来了：{name}（{app_id} / {version}）"
+                              + ("，封面已生成" if cover_bytes else ""))
         elif res.get("timeout"):
             out["message"] = "设备收到指令但没在时限内回话（下载或编译可能还在进行），别断言已成功"
         elif human:
@@ -451,7 +638,12 @@ class PetMiniapp(Star):
         else:
             tools = [t.get("name") for t in (caps.get("tools") or []) if t.get("name")]
             lines.append(f"设备：{caps.get('session_id')} 在线")
-            lines.append("miniapp_install：" + ("有" if "miniapp_install" in tools else "没有（固件未启用运行时）"))
+            lines.append("App 包安装：" + ("有（miniapp_apps_install，v2 生态包）"
+                                          if "miniapp_apps_install" in tools
+                                          else "没有（固件不支持 v2 包安装）"))
+            lines.append("单文件安装：" + ("有（miniapp_install）"
+                                          if "miniapp_install" in tools
+                                          else "没有（固件未启用运行时）"))
         if self._last_deploy:
             d = self._last_deploy
             lines.append(f"上次下发：{d.get('name')}（{d.get('id')}）→ {'成功' if d.get('ok') else '失败'}")

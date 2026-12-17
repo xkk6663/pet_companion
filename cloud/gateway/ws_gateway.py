@@ -1980,7 +1980,13 @@ async def apps_publish(payload: dict, request: Request):
 
 @app.post("/apps/deploy")
 async def apps_deploy(payload: dict, request: Request):
-    """落盘 + 下发 apps_install（设备按官方包格式逐文件安装）。"""
+    """落盘 + 下发 v2 App 包安装动作（设备按官方包格式逐文件安装并自启动）。
+
+    注意：设备 MCP 工具名 `self.miniapp.apps_install` 在对上层暴露时按
+    `self.` 后面的路径拼成 `miniapp_apps_install`（见 ai_action.c）；
+    2026-12-17 前这里误写成 `apps_install`，设备不认识该动作，表现为
+    "超时 60s（设备没回话）"，实际包已落盘但从未下发安装。
+    """
     sid = str(payload.get("session_id") or "").strip()
     if not sid:
         raise HTTPException(status_code=400, detail="session_id 必填")
@@ -1988,8 +1994,11 @@ async def apps_deploy(payload: dict, request: Request):
     conn = SESSIONS.get(sid)
     if not conn:
         return {"ok": False, "reason": "device_offline", "published": pub}
+    tools = {t.get("name") for t in (conn.get("caps") or {}).get("tools", [])}
+    if tools and "miniapp_apps_install" not in tools:
+        return {"ok": False, "reason": "device_no_app_package", "published": pub}
     res = await run_action(
-        sid, conn["ws"], "apps_install",
+        sid, conn["ws"], "miniapp_apps_install",
         {"id": pub["id"], "version": pub["version"], "name": pub["display_name"][:32],
          "base_url": pub["package_url"], "size": pub["total_size"]},
         timeout=float(payload.get("timeout", 75)))
@@ -2049,6 +2058,7 @@ async def health():
         # ★ 2026-12-01：官方 App 包（/apps/*）已上线。部署后 curl /health 看到
         #   apps_v2=true 才能确认跑的是新版（旧版没有该键）。
         "apps_v2": True,
+        "apps_v2_action": "miniapp_apps_install",
         # ★ §40：文字随 audio 帧下发（设备起播才显示）。部署后 curl /health
         #   看到这个字段为 true，才能确认跑的是新版脚本（旧版没有该键）。
         "tts_text_align": True,

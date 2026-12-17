@@ -73,10 +73,55 @@ static void touch_probe_bus(void)
     }
 }
 
+/* ---- 合成手势注入（局域网验收用）----
+ * 普通 LVGL 页面没法用 /api/miniapp/touch 点/滑，只能靠真手指。这里在 indev
+ * 读回调里造一段脚本化 press→move→release，配合 /api/ui/touch 就能远程
+ * 点按和拖动列表，验收"商店能不能滑""退出后残留消没消"。 */
+static volatile int s_gest_active;
+static int s_gest_x0, s_gest_y0, s_gest_x1, s_gest_y1;
+static int s_gest_steps, s_gest_i, s_gest_hold;
+
+void disp_touch_gesture(int x0, int y0, int x1, int y1, int steps)
+{
+    if (steps < 0) {
+        steps = 0;
+    }
+    s_gest_x0 = x0;
+    s_gest_y0 = y0;
+    s_gest_x1 = x1;
+    s_gest_y1 = y1;
+    s_gest_steps = steps;
+    s_gest_i = 0;
+    s_gest_hold = 0;
+    s_gest_active = 1;
+}
+
+bool disp_touch_gesture_busy(void) { return s_gest_active != 0; }
+
 static void touch_diag_read(lv_indev_t *indev, lv_indev_data_t *data)
 {
     if (s_touch_orig_read != NULL) {
         s_touch_orig_read(indev, data);
+    }
+    if (s_gest_active) {
+        /* 每 3 次读推进一帧，形成连续的按下-拖动，LVGL 才认成滚动而不是点击 */
+        if (++s_gest_hold >= 3) {
+            s_gest_hold = 0;
+            s_gest_i++;
+        }
+        if (s_gest_i > s_gest_steps) {
+            data->state = LV_INDEV_STATE_RELEASED;
+            data->point.x = s_gest_x1;
+            data->point.y = s_gest_y1;
+            s_gest_active = 0;
+            ESP_LOGI(TAG, "gesture done (%d,%d)->(%d,%d) steps=%d",
+                     s_gest_x0, s_gest_y0, s_gest_x1, s_gest_y1, s_gest_steps);
+        } else {
+            int i = s_gest_i;
+            data->state = LV_INDEV_STATE_PRESSED;
+            data->point.x = s_gest_x0 + (s_gest_x1 - s_gest_x0) * i / (s_gest_steps > 0 ? s_gest_steps : 1);
+            data->point.y = s_gest_y0 + (s_gest_y1 - s_gest_y0) * i / (s_gest_steps > 0 ? s_gest_steps : 1);
+        }
     }
     s_touch_reads++;
     if (data->state == LV_INDEV_STATE_PRESSED) {
@@ -368,4 +413,90 @@ esp_err_t disp_fb_get(void **fb0, void **fb1)
     *fb0 = f0;
     *fb1 = f1;
     return ESP_OK;
+}
+
+/* ============================================================
+ *  RAW 小应用独占通道（S18 移植）
+ * ============================================================ */
+
+static lv_display_flush_cb_t s_flush_orig;      /* 冻结前的 LVGL flush 回调 */
+static volatile bool s_flush_frozen;
+
+/* guard：RAW 期间 LVGL 的 flush 一律"只回 ready、不画"。这样哪怕别的页面
+ * 在这期间 invalidate，也绝不会把像素拷进我们正在写的那块面板 fb。 */
+static void raw_flush_guard(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    (void)area;
+    (void)px_map;
+    lv_display_flush_ready(disp);
+}
+
+esp_err_t disp_flush_freeze(bool frozen)
+{
+    if (s_disp == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (frozen) {
+        if (s_flush_frozen) {
+            return ESP_OK;
+        }
+        s_flush_orig = lv_display_get_flush_cb(s_disp);
+        lv_display_set_flush_cb(s_disp, raw_flush_guard);
+        s_flush_frozen = true;
+        ESP_LOGI(TAG, "LVGL flush frozen (orig=%p)", (void *)s_flush_orig);
+        return ESP_OK;
+    }
+    if (!s_flush_frozen) {
+        return ESP_OK;
+    }
+    lv_display_set_flush_cb(s_disp, s_flush_orig != NULL ? s_flush_orig : raw_flush_guard);
+    s_flush_frozen = false;
+    ESP_LOGI(TAG, "LVGL flush restored (orig=%p)", (void *)s_flush_orig);
+    return ESP_OK;
+}
+
+bool disp_flush_frozen(void)
+{
+    return s_flush_frozen;
+}
+
+static void *s_cur_panel_fb;      /* 全屏 show 过后，面板当前扫描的那块 fb */
+
+esp_err_t disp_panel_show(void *fb)
+{
+    if (fb == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_lcd_panel_handle_t panel = bsp_display_get_panel();
+    if (panel == NULL) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel, 0, 0, BOARD_LCD_H_RES, BOARD_LCD_V_RES, fb);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "panel show failed: %s", esp_err_to_name(err));
+    } else {
+        s_cur_panel_fb = fb;
+    }
+    return err;
+}
+
+void *disp_panel_current_fb(void)
+{
+    return s_cur_panel_fb;
+}
+
+esp_err_t disp_panel_blit(int x_start, int y_start, int x_end, int y_end, const void *pixels)
+{
+    if (pixels == NULL || x_end <= x_start || y_end <= y_start) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (x_start < 0 || y_start < 0 || x_end > BOARD_LCD_H_RES || y_end > BOARD_LCD_V_RES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_lcd_panel_handle_t panel = bsp_display_get_panel();
+    if (panel == NULL) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    /* 驱动的 x_end/y_end 是**含端点**坐标 */
+    return esp_lcd_panel_draw_bitmap(panel, x_start, y_start, x_end - 1, y_end - 1, pixels);
 }

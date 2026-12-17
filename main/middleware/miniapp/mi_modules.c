@@ -18,6 +18,7 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "sdkconfig.h"
 #include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -27,7 +28,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#if CONFIG_MI_DISPLAY_BACKEND_OFFICIAL
+/* S18：官方 `lua_module_display`（渲染核 + 绑定）。require 表里仍是
+ * `luaopen_display`，只是实现换成了官方那份；`lua_module_display_register()`
+ * 负责建互斥锁并把 `<close>` 退出清理注册到 cap_lua 垫片。 */
+#include "display/lua_module_display.h"
+#else
 #include "mi_display.h"
+#endif
 #include "miniapp_runtime.h"
 
 static const char *TAG = "MI_MODULES";
@@ -1034,5 +1042,11 @@ void mi_modules_install(lua_State *L)
     luaL_setfuncs(L, s_audio_lib, 0);
     lua_setglobal(L, "audio");
 
+#if CONFIG_MI_DISPLAY_BACKEND_OFFICIAL
+    esp_err_t disp_err = lua_module_display_register();
+    if (disp_err != ESP_OK) {
+        ESP_LOGE(TAG, "display module register failed: %s", esp_err_to_name(disp_err));
+    }
+#endif
     ESP_LOGI(TAG, "modules installed, app_dir=%s", s_app_dir[0] ? s_app_dir : "(none)");
 }

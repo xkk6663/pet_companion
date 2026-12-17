@@ -8,8 +8,8 @@ description: 为 ESP32-S31-Korvo-1 桌面宠物写 Lua 小应用（800×480 触�
 设备是 ESP32-S31，800×480 触摸屏 + 扬声器，四键：SET / MODE / VOL- / VOL+。
 Lua 运行在设备本地，**单脚本、无文件读写、无网络、无 require**，每 20ms 调一次 `on_tick(dt)`。
 安装包遵循 **ESP-Claw 官方 App 包**：`<id>/{launcher.json, scripts/main.lua, assets/}`。
-**你只写 `scripts/main.lua` 这一段源码**；`launcher.json`（含 display_name/catalog/args）与
-`_metadata.json` 由云端生成，不要手写、也不要自己写多文件。
+**你只写 `scripts/main.lua` 这一段源码**；`launcher.json`（含 display_name/catalog/args）、
+`_metadata.json` 与 64×64 封面 `assets/icon.jpg` 由云端生成，不要手写、也不要自己写多文件。
 
 ## 硬规则（违反就会被拒装或黑屏）
 
@@ -59,6 +59,8 @@ app.exit()         -- 退出回 APPS
 ```
 
 坐标原点左上，x 0–799，y 0–479；越界自动裁剪。
+传给 `screen.*` 的坐标/宽高/半径/字号/线宽请使用**整数**（浮点用 `math.floor(x+0.5)` 取整）；
+固件虽已容错取整，但整数坐标行为最稳。
 
 ## 渲染模型（决定手感）
 
@@ -151,7 +153,8 @@ end
 
 - 云端（v2，默认）：插件工具 `pet_miniapp_build` → `POST /apps/deploy`
   `{"session_id","id","version","name","description","files":[{"path":"scripts/main.lua","text":code}]}`
-  → 网关生成 `launcher.json` + `_metadata.json` → 设备拉清单、逐文件下载、原子切换。
+  → 插件自动生成 `assets/icon.jpg` 封面（可选 `cover` 指定主字）→ 网关生成 `launcher.json` +
+  `_metadata.json` → 下发 `miniapp_apps_install` → 设备拉清单、逐文件下载、原子切换。
 - 云端（legacy）：`POST /miniapp/deploy`（单文件 `<id>-<ver>.lua` + `miniapp_install`），仅回退时用。
 - 本地自检：`POST /api/apps/install?id=&name=&version=`，body 直接是 Lua 源码；
   或 body 传包安装 JSON `{"id","base_url","size"}`。

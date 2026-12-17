@@ -166,7 +166,11 @@ static void rebuild(void)
         row_build(i, it, y);
         y += ROW_H + 8;
     }
-    lv_obj_set_height(s_list, LV_MAX(y, 330));
+    /* ★ 2026-12-11：这里以前把 s_list 的高度也设成内容高度（LV_MAX(y, 330)），
+     *   容器被撑到和别人一样高 → 滚动区间恒为 0，手指怎么划都不动。
+     *   容器必须保持固定的可视高度（create 时设的 352），让子行溢出到框外，
+     *   LVGL 才会按子对象范围算出可滚动的距离。 */
+    lv_obj_update_layout(s_list);
     s_built_gen = mi_catalog_gen();
 }
 

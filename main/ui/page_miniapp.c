@@ -25,6 +25,7 @@
 
 #include "platform/board_map.h"
 #include "middleware/camera/camera_service.h"
+#include "middleware/miniapp/display_port/mi_disp_rawp.h"
 #include "middleware/miniapp/miniapp_runtime.h"
 #include "middleware/miniapp/miniapp_screen.h"
 #include "middleware/periph/button_service.h"
@@ -187,6 +188,13 @@ static void page_tick_cb(lv_timer_t *t)
 
     poll_touch();
 
+    /* ★ S18：官方 display 后端独占期间，LVGL 这边只维护触摸采样，不再调度
+     *   失效/重绘 —— 像素已由小应用直接写进面板 fb（flush 也被冻结了），
+     *   这里的 invalidate 只会白跑一次 LVGL 渲染。 */
+    if (mi_disp_rawp_active()) {
+        return;
+    }
+
     /* ★ 2026-11-29：不再"一帧在飞就等"。
      *   LVGL 本来就是单线程：timer 在两次 refresh 之间跑，invalidate 只会被
      *   合并到下一帧，不会重入。原来的 inflight 门控会把帧率砍半（33ms 门控
@@ -298,6 +306,12 @@ static void mini_destroy(lv_obj_t *page)
     if (page) {
         lv_obj_del(page);
     }
+
+    /* ★ S18：RAW 独占兜底退出。生态包自己调 screen:close() / lua_close 时会走
+     *   "解除冻结"的正常路径；但如果应用被 MODE 强退、VM 还没来得及回收，
+     *   这里必须先把 LVGL flush 解冻，否则主界面会一直停在冻结态（黑屏）。
+     *   幂等：正常路径已退出时这里什么都不做。 */
+    mi_disp_rawp_exit();
 
     /* 通知运行时：页面已关，回收 VM / 清场景 */
     miniapp_runtime_page_closed();

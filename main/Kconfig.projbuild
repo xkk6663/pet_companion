@@ -161,3 +161,25 @@ menu "音频链路 / Audio Pipeline（受控配置）"
             验完必须改回 y。
 
 endmenu
+
+menu "小应用显示后端 / Miniapp Display Backend（S18 移植开关）"
+
+    config MI_DISPLAY_BACKEND_OFFICIAL
+        bool "官方 lua_module_display（span 光栅器 + 面板 fb 零拷贝）"
+        default y
+        help
+            见 docs/开发文档/S18_官方lua_module_display完整移植_可执行计划.md。
+
+            y（默认，S18 目标态）：
+              渲染 = 官方 display_raster 直接写像素；上屏 = 借面板两块 fb 做内部
+              双缓冲，present 时只切 cur_fb_index + msync（0 拷贝）；
+              LVGL 在小应用独占期间被冻结（flush 只回 ready）。
+              clock_dial_demo 预期 146 ms/帧 → ≤ 25 ms/帧。
+
+            n（回退档）：
+              mi_display.c 兼容 facade + miniapp_screen 的 LVGL 图元回放
+              （3~6 fps）。编译期二选一，`luaopen_display` 不会重复定义。
+
+            切换后必须整编（`idf.py fullclean` 不必，但要让它重跑 cmake）。
+
+endmenu

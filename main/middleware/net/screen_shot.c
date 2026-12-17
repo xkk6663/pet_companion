@@ -97,6 +97,13 @@ esp_err_t screen_shot_take(uint8_t **rgb565, int *w, int *h, int scale)
      *   主动重刷：hook 装好后下一帧自然会把在屏缓冲记下来，第二次请求就能取到。
      *   优先用 flush 时记下的"在屏"缓冲；首次抓图/软件旋转等异常时退回 fb[0] */
     const void *on_screen = s_on_screen_fb;
+    /* ★ 2026-12-11：面板当前扫描的 fb 才是"屏幕上真正看到的"。
+     *   RAW 小应用独占期间 LVGL 不 flush，s_on_screen_fb 会停在旧的那一块；
+     *   只靠它抓图会抓到应用没在显示的画面（实测：只有背景、没有图元）。 */
+    void *panel_cur = disp_panel_current_fb();
+    if (panel_cur != NULL) {
+        on_screen = panel_cur;
+    }
     if (fb[0] != NULL && on_screen != fb[0] && on_screen != fb[1]) {
         on_screen = fb[0];
     }

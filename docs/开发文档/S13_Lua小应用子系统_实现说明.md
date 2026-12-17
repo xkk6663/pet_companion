@@ -256,4 +256,41 @@ Content-Type: text/plain
 3. 截图确认画面出现（不是全黑），且每秒帧率/CPU 在页脚正常。
 4. `touch?x=&y=&e=0` 后 `list.touch` 递增，游戏分数变化。
 5. `key?k=1&e=0`（MODE）能退出回 APPS；`k=0` 暂停/继续；VOL± 改系统音量。
-6. 云端：`/caps` 有当前 session → `POST /miniapp/deploy` 新 id → `list` 里出现并 `current` 切换。
+6. 云端：`/caps` 有当前 session → `POST /apps/deploy`（v2 目录包）新 id → 设备回 `miniapp_apps_install` 成功、`list` 里出现并 `current` 切换；APPS 列表无需切 tab 自动出现并带云端封面。
+
+## 14. 云端生成闭环收尾记录（2026-12-17）
+
+> 目标：一句话让云端编写 Lua 小应用 → 网关按 ESP-Claw 官方 App 包发布 → 设备下载安装并可直接游玩；
+> 同时云端自动生成应用封面。
+
+### 14.1 本轮修掉的阻断
+
+| # | 现象 | 根因 | 修复落点 |
+|---|---|---|---|
+| 1 | AstrBot 生成后 60 s 超时，设备无反应 | 网关 `/apps/deploy` 下发动作名写成 `apps_install`，固件注册的是 `miniapp_apps_install`（`self.miniapp.apps_install`） | `cloud/gateway/ws_gateway.py`：改动作名；缺 `miniapp_apps_install` caps 返回 `device_no_app_package`；`/health` 增加 `apps_v2_action` |
+| 2 | 复杂 Lua（接糖果）解析即重启（Stack protection fault） | `MI_TASK_STACK` 仍为 8 KB，与静态池 `TASK_INT_STATIC(s_mi, 12*1024)` 不一致，Lua parser `luaH_newkey` 栈溢出 | `main/middleware/miniapp/miniapp_runtime.c`：宏改为 `12 * 1024`，与静态栈/报表一致 |
+| 3 | 游戏运行几帧后冻结、首帧残留 | 生成代码给 `screen.circle` 等传浮点坐标，`luaL_checkinteger` 报 `number has no integer representation`；连续 3 次 tick 报错触发 `vm_teardown_locked()` | 同文件：新增 `arg_int/arg_optint` 四舍五入容错并用于 `screen.*` 绑定；插件 `LUA_SDK` 提示整数坐标 |
+| 4 | 新应用装完不在 APPS 列表，需切 tab 才出现 | APPS 页的 `tick_cb` 轮询 `mi_store_change_seq()`，但包提交路径从未调用 `mi_store_notify_changed()` | `main/middleware/miniapp/miniapp_store.c`：`commit_root()` 成功后 bump 序号 |
+| 5 | 封面在 APPS 列表只显示 `LUA` 占位 | 云端先生成 128×128，超出固件 `miniapp_icon.c` 解码缓冲上限 `64×64×8`，被静默放弃；改为 64×64 后正常解码显示 | `cloud/astrbot_plugin_pet_miniapp/main.py`：128 超采样绘制后 LANCZOS 缩 64×64 JPEG；网关自动写 `launcher.json.icon` |
+
+### 14.2 云端插件收尾整理
+
+- `astrbot_plugin_pet_miniapp/main.py`：模块文档串更新为 v2 链路（`/apps/deploy` →
+  `miniapp_apps_install`）；`_precheck_code()` 前置静态检查（全局 `on_tick`、禁 `require`、
+  禁 `io/os/debug/package/coroutine`、需 `begin/present`）；`REASON_MAP` 补全 v2 回执；
+  `_make_cover()` 自动生成 64×64 封面并支持可选 `cover` 参数；
+  状态指令同时展示 `miniapp_apps_install`（v2）与 `miniapp_install`（单文件）。
+- `_conf_schema.json` 补 `use_app_package` 开关（默认 true，可回退旧接口），`metadata.yaml` 同步 v2 描述。
+- 补本地缺失的 `cloud/astrbot_plugin_pet_device/`（与服务器插件同源），补齐 README/install.sh。
+- 清理 `cloud/gateway/create_gateway_key.sh` 中硬编码的面板密码（改为环境变量/交互输入），
+  `config.example.json` 的公网地址改为 `<server>` 占位符。
+
+### 14.3 真机端到端验证（PC 10.148.98.238 → 设备 10.148.98.252）
+
+| 应用 | 生成结果 | 页面/交互 | 退出与列表 |
+|---|---|---|---|
+| 打地鼠 `whackamole` | AstrBot 一句话生成，`ok:true, cover=assets/icon.jpg`，包 7,689 B | 9 洞 + 倒计时，触摸计分正常 | MODE 退出回 APPS |
+| 石头剪刀布 `rps` | 一句话生成，`cover=assets/icon.jpg` | 三按钮 + 电脑选择 + 输赢提示 | 退出后 APPS 显示紫色“石”字封面 |
+| 猜数字 `guessnum` | 一句话生成，`cover=assets/icon.jpg` | 1~9 九宫格按钮 | MODE 退出后 **不切 tab** 自动出现，显示橙黄“猜”字封面 |
+
+> 旧版生成的 `timer` / `catchcandy` / `whackamole` 包不含封面，重新生成或重新发布会自动带封面。

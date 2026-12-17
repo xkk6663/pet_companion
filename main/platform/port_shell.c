@@ -29,6 +29,7 @@
 #include "freertos/task.h"
 
 #include "middleware/miniapp/miniapp_runtime.h"
+#include "middleware/miniapp/miniapp_catalog.h"
 #include "ui/ui_manager/page_manager.h"
 #include "ui/page_main.h"
 #include "ui/page_miniapp.h"
@@ -188,6 +189,15 @@ static void handle_line(char *line)
             int idx = atoi(s);
             page_main_request_tab(idx);
             reply("tab %d requested", idx);
+        }
+    } else if (strcmp(cmd, "cat") == 0) {
+        /* 商店目录自检（不碰 LVGL，纯网络/解析）：cat / cat refresh */
+        char *s = strtok_r(NULL, " ", &save);
+        if (s != NULL && strcmp(s, "refresh") == 0) {
+            reply("catalog refresh -> %s", mi_catalog_refresh_async() ? "started" : "rejected(busy)");
+        } else {
+            reply("catalog state=%d count=%d msg=%s", (int)mi_catalog_state(),
+                  mi_catalog_count(), mi_catalog_message());
         }
     } else if (strcmp(cmd, "fps") == 0) {
         reply("miniapp fps(last window)=%d", page_miniapp_last_fps());
