@@ -71,6 +71,7 @@
 #include "esp_heap_caps.h"
 
 #include "mic_frontend.h"
+#include "esp_codec_dev.h"               /* 仅 .c 引厂商驱动接口；公共头已解耦（G3） */
 #include "mic_monitor.h"     /* REC 双麦可视化：复用原始 L/R 采样 */
 #include "esp_gsc.h"        /* esp_gsc_create/process/destroy（esp-sr, S31 有导出） */
 

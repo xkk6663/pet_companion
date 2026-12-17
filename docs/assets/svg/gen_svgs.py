@@ -224,7 +224,7 @@ def d_two_axis_layers():
           T(64, 472, '三条铁律（写进 CI 的 G1~G10，见 01_工程分层架构.md）', 12.5, '#9a3412', bold=True),
           T(64, 496, '① 中间层不许 #include "lvgl.h"；UI 不许直接 include bsp/esp-bsp.h、esp_lcd_*、driver/gpio.h（几何量走 platform/board_map.h）。', 11.5, '#7c2d12'),
           T(64, 518, '② 反向依赖一律改注册表（固定槽、禁 malloc）/ 回调表（xxx_ops_t）/ 队列与事件位 —— 不许直接 include 上层头。', 11.5, '#7c2d12'),
-          T(64, 538, '现在：55 处跨层违规 → 32 条存量基线（17 文件）；web_server / port_shell / miniapp_runtime 已改经 port_ui 桥访问 UI，新增违规 CI 直接失败。', 11, MUT)]
+          T(64, 538, '现在：55 处跨层违规 → 4 条存量基线（4 文件）；业务钩子 / 端点 / BSP 端口已倒置收口，新增违规 CI 直接失败。', 11, MUT)]
     b.append(T(48, 580, '横向四层的意义：改 UI 不必动 middleware，改驱动不必动 ai；纵向五层的意义：任何一次对话失败都能定位到「传输/解码/执行/会话/表达」中的一级。', 11, MUT))
     return svg('two-axis-layers.svg', W, H, ''.join(b), '两条切分线：纵向端云五层，横向设备四层',
                '看懂这张图，就看懂了这个工程为什么这么分层')
@@ -458,7 +458,7 @@ def d_layering_model():
 
     b.append(R(48, 536, 892, 56, OK[0], OK[1], rx=8))
     b.append(T(64, 558, '橙色虚线 = 反向通道：注册表 / 回调 / 事件 / port_ui 桥（低层只声明接口，实现在 UI）；蓝色 = 唯一合法的向下依赖。', 11, '#166534'))
-    b.append(T(64, 578, '落地证据：python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json → 存量 32 条 / 新增 0，CI 强制。', 11, '#166534'))
+    b.append(T(64, 578, '落地证据：python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json → 存量 4 条 / 新增 0，CI 强制。', 11, '#166534'))
     return svg('layering-model.svg', W, H, ''.join(b), 'L0~L4 五层模型与唯一合法依赖方向',
                '文档写什么，tools/layering/layer_guard.py 就查什么')
 
@@ -524,8 +524,8 @@ def d_layering_bridge():
         yy += 19
     b.append(R(520, 602, 452, 140, GREY[0], GREY[1], rx=10))
     b.append(T(536, 626, '护栏结果', 12.5, '#334155', bold=True))
-    stats = [('51 → 32', '扫描总量（补齐 miniapp / BSP 门禁盲区后）', '#1e40af'),
-             ('32 / 0', '基线存量（17 文件 / 31 high / 1 medium） / 新增', '#166534'),
+    stats = [('51 → 4', '扫描总量（门禁加固 + 两轮存量清偿后）', '#1e40af'),
+             ('4 / 0', '基线存量（4 文件 / 3 high / 1 medium） / 新增', '#166534'),
              ('✓', 'CI：G1~G10 护栏 + 脱机单测 86 passed', '#166534')]
     yy = 640
     for big, desc, col in stats:

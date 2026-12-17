@@ -71,7 +71,7 @@
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
-#include "bsp/esp-bsp.h"
+#include "platform/port_sd.h"
 
 #include "sdcard_service.h"
 
@@ -120,8 +120,8 @@ esp_err_t sdcard_service_mount(void)
         return ESP_OK;
     }
 
-    /* ① host：用 BSP 的默认值（SDMMC_HOST_DEFAULT），再覆盖一项 */
-    bsp_sdcard_get_sdmmc_host(SDMMC_HOST_SLOT_0, &s_host);
+    /* ① host：用平台端口的默认值（BSP 的 SDMMC_HOST_DEFAULT），再覆盖一项 */
+    port_sd_get_host(&s_host);
 
     /* BSP 只给 SDMMC_FREQ_DEFAULT(=20MHz)。录像要 ~1 MB/s、照片是百 KB 级，
      * 提到 HIGHSPEED 让 4-bit 总线跑满，把余量留给"边录边写"。 */
@@ -129,15 +129,15 @@ esp_err_t sdcard_service_mount(void)
 
     sdcard_setup_dma_buffer(&s_host);
 
-    /* ② slot：BSP 已含 width=4 + 全部引脚（cmd/clk/d0-d3），不必自己填 */
-    bsp_sdcard_sdmmc_get_slot(SDMMC_HOST_SLOT_0, &s_slot);
+    /* ② slot：平台端口已含 width=4 + 全部引脚（cmd/clk/d0-d3），不必自己填 */
+    port_sd_get_slot(&s_slot);
 
     /* ③ ★ main 版漏掉的关键一步：SD 卡**电源使能**（GPIO39，低有效）。
      *    不用 bsp_sdcard_sdmmc_mount() 就必须自己补 —— 理由见文件头 [2]。
      *    失败不致命（继续尝试挂载；有些板子上电默认已使能）。 */
-    esp_err_t feat = bsp_feature_enable(BSP_FEATURE_SD, true);
+    esp_err_t feat = port_sd_power_enable(true);
     if (feat != ESP_OK) {
-        ESP_LOGW(TAG, "BSP_FEATURE_SD enable failed: %s", esp_err_to_name(feat));
+        ESP_LOGW(TAG, "SD power enable failed: %s", esp_err_to_name(feat));
     }
 
     /* ④ 挂载参数：★ 绝不 format —— SD 卡上是用户数据 */

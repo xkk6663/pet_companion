@@ -33,6 +33,10 @@ idf_component_register(SRCS
                         "platform/port_storage.c"
                         "platform/port_time.c"
                         "platform/port_bus.c"
+                        "platform/port_audio.c"
+                        "platform/port_camera.c"
+                        "platform/port_adc.c"
+                        "platform/port_sd.c"
                         "middleware/audio/audio_service.c"
                         ## ---- 双麦前端（BSS 直通 / GSC 波束成形）----
                         "middleware/audio/mic_frontend.c"
@@ -72,6 +76,8 @@ idf_component_register(SRCS
                         "middleware/miniapp/miniapp_icon.c"
                         ## ---- S12 M2-2：内置示例应用（源码嵌入 flash）----
                         "middleware/miniapp/miniapp_builtin.c"
+                        "middleware/ai/ai_stack.c"
+                        "middleware/ai/web_business_endpoints.c"
                         "middleware/ai/ai_action_endpoints.c"
                         "middleware/ai/ai_punch.c"
                         "middleware/ai/ai_action.c"

@@ -68,10 +68,11 @@ PATH_MAP = [
 # 文件级覆盖：camera/ 与 media/ 内部混了三层，逐个点名（迁移后删掉这些条目）
 FILE_MAP = {
     # L2 驱动（机制）
-    "main/middleware/camera/camera_service": "drivers",
     "main/middleware/camera/ov3660_fmt": "drivers",
     "main/middleware/camera/jpeg_util": "drivers",
-    # L3 服务（策略/管线）
+    # L3 服务（策略/管线；camera_service 是编排服务而非裸驱动）
+    "main/middleware/camera/camera_service": "services",
+    "main/middleware/periph/safe_reboot": "services",   # 有序重启编排（相机/SD/Wi-Fi 收尾），非裸驱动
     "main/middleware/camera/viewfinder": "services",
     "main/middleware/camera/face_service": "services",
     "main/middleware/camera/face_recog_service": "services",
@@ -299,8 +300,9 @@ def main(argv=None) -> int:
                 if lay in ("drivers", "services", "business", "app") and BSP_INCLUDE.search(line):
                     add("G9", "high", lay, rel, ln, line,
                         "platform 之外直接 include bsp/*，板级初始化应收口到 L0")
-                # G4 中间层认识 UI
-                if lay in ("drivers", "services", "business", "platform"):
+                # G4 中间层认识 UI（platform/port_display.h 是文档明确的 LVGL port 例外）
+                if lay in ("drivers", "services", "business", "platform") and \
+                        rel != "main/platform/port_display.h":
                     if inc.startswith("ui/") or base == "lvgl.h":
                         add("G4", "high", lay, rel, ln, line,
                             "中间层 include UI/LVGL，层次倒置")
@@ -310,7 +312,7 @@ def main(argv=None) -> int:
                 #     属于"与云端对话的接口"，不是硬件依赖，不算 G3；
                 #   · 驱动自己的公共头（ov3660_fmt.h 带 esp_cam_sensor_types）由
                 #     PATH_MAP 判为 drivers，允许 —— 驱动就该认识自己的硬件。
-                if is_hdr and lay in ("drivers", "services", "business", "platform"):
+                if is_hdr and lay in ("services", "business"):
                     if HARDWARE_INCLUDE.search(line):
                         add("G3", "high", lay, rel, ln, line,
                             "公共头暴露板级/硬件类型，消费者被迫继承硬件依赖")

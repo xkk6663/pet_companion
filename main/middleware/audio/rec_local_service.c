@@ -31,6 +31,7 @@
 #include "mic_gate.h"
 #include "mic_monitor.h"      /* REC 双麦频域/响度可视化：录音块旁路投递 */
 #include "rec_local_service.h"
+#include "esp_codec_dev.h"
 #include "middleware/mem_diag.h"
 #include "middleware/periph/sdcard_service.h"
 

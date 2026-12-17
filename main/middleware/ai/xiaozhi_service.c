@@ -50,14 +50,7 @@
 #include "ws_client.h"
 #include "voice_service.h"
 #include "event_bus.h"
-#include "ai_light.h"
-#include "ai_speaker.h"
-#include "ai_camera.h"
-#include "ai_device.h"
-#include "ai_punch.h"
-#include "ai_action.h"
-#include "ai_music.h"
-#include "ai_miniapp.h"
+#include "esp_mcp_engine.h"         /* MCP 引擎仅做传输壳；ai_* 业务实现由 ai_stack.c 注入 */
 #include "music_source.h"
 #include "middleware/audio/media_player_service.h"  /* 反向抢占：起会话前停歌 */
 #include "middleware/periph/safe_reboot.h"
@@ -600,7 +593,7 @@ static void on_ws_state(bool connected, void *ctx)
     if (connected) {
         /* 每条新连接都重报能力表：网关重启、固件升级后两边自动对齐，
          * 不必人工同步工具清单。★ 只入队，不在事件任务里等。 */
-        ai_action_report_caps();
+        xiaozhi_ai_report_caps();
     }
     if (connected && s_state == XZ_STATE_PREPARING) {
         set_state(XZ_STATE_CHATTING);   /* 管线已就绪 + 连接就绪 = 会话可用 */
@@ -801,21 +794,10 @@ static esp_err_t tools_attach_once(void)
         s_mcp = NULL;
         return (ret == ESP_OK) ? ESP_FAIL : ret;
     }
-    struct { const char *name; esp_err_t (*fn)(esp_mcp_t *); } tab[] = {
-        { "light",   ai_light_attach   },
-        { "speaker", ai_speaker_attach },
-        { "camera",  ai_camera_attach  },
-        { "punch",   ai_punch_attach   },
-        { "music",   ai_music_attach   },
-        { "device",  ai_device_attach  },
-        { "miniapp", ai_miniapp_attach  },   /* S12：云端下发 Lua 小应用 */
-    };
-    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
-        ret = tab[i].fn(s_mcp);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "ai_%s_attach failed: %s", tab[i].name, esp_err_to_name(ret));
-            return ret;
-        }
+    ret = xiaozhi_ai_attach_tools(s_mcp);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "ai tools attach failed: %s", esp_err_to_name(ret));
+        return ret;
     }
     ESP_LOGI(TAG, "mcp tool shells attached (16 tools, idle engine)");
     return ESP_OK;
@@ -1292,14 +1274,10 @@ void xiaozhi_service_init(void)
         }
     }
 
-    /* 工具层：相机 explain 客户端 + 结果上桥 */
-    if (ai_camera_init() == ESP_OK) {
-        ai_camera_set_result_cb(on_tool_result);
-    } else {
+    /* 工具层结果上桥（相机/打卡/点歌；业务实现在 ai_stack.c） */
+    if (!xiaozhi_ai_bind_result_cb(on_tool_result)) {
         ESP_LOGW(TAG, "ai_camera_init failed (vision tools disabled)");
     }
-    ai_punch_set_result_cb(on_tool_result);
-    ai_music_set_result_cb(on_tool_result);
 
     /* ★ 云侧点歌的配置源。以前**从来没被调用过**（F59）⇒ s_base 一直为空，
      *   music_source_search() 直接返回 -1，点歌永远"没找到可播的版本"。
@@ -1316,7 +1294,7 @@ void xiaozhi_service_init(void)
 
     /* ★ S9 P0：MCP 空转 ⇒ 反向调用的真实通道是 WS action relay。
      *   没有它，云端说"打卡"只能编一句话（实机已踩）。 */
-    if (ai_action_init() != ESP_OK) {
+    if (xiaozhi_ai_init_actions() != ESP_OK) {
         ESP_LOGW(TAG, "ai_action init failed (cloud actions disabled)");
     }
 

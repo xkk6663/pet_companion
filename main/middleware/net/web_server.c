@@ -45,7 +45,6 @@
 #include "middleware/periph/sdcard_service.h"
 #include "middleware/periph/companion_stats.h"      /* ★ 陪伴时长：监视面板数据源 */
 #include "middleware/net/net_time_service.h"       /* ★ 校时状态（今日桶名字） */
-#include "middleware/camera/punch_service.h"
 #include "middleware/camera/camera_service.h"       /* /stream.mjpg：720p JPEG 直出 / 占用查询 */
 #include "middleware/camera/jpeg_util.h"            /* ★ §76：截图 JPEG 软编 */
 #include "middleware/media/record_video_service.h"  /* P1：录像中拒绝 MJPEG */
@@ -54,7 +53,6 @@
 #include "middleware/net/screen_shot.h"             /* ★ §76：RGB framebuffer 直读 */
 #include "mcu_rgb565_bmp.h"                         /* ★ P0：RGB565 → BMP 纯编码 */
 #include "avi_mjpeg_demuxer.h"
-#include "middleware/media/wallpaper_service.h"     /* ★ §75 补充 2：壁纸管理 */
 #include "middleware/net/web_server.h"
 #include "middleware/net/web_action.h"       /* ★ P2：业务动作端点注册表（本文件不再认识业务） */
 #include "middleware/net/wifi_manager.h"            /* ★ S9 §3.5：/api/system/status */
@@ -71,6 +69,10 @@
 
 static const char *TAG = "WEB";
 
+/** 本地路径缓冲上限（替代业务层 PUNCH_PATH_MAX，避免服务层依赖业务头） */
+#define WEB_PATH_MAX 160
+static web_upload_validator_fn s_upload_validator;
+
 /* ---------------------------------------------------------------------------
  *  内嵌单页 HTML（CMake EMBED_FILES "web/index.html"）
  *  ★ 符号命名实证（build/index.html.S）：IDF data_file_embed_asm 只按
@@ -79,36 +81,6 @@ static const char *TAG = "WEB";
  * ------------------------------------------------------------------------- */
 extern const unsigned char web_index_start[] asm("_binary_index_html_start");
 extern const unsigned char web_index_end[]   asm("_binary_index_html_end");
-
-/* ---------------------------------------------------------------------------
- *  打卡事件槽：代际号 + 快照 + 互斥锁（punch 回调写，轮询 handler 读）
- * ------------------------------------------------------------------------- */
-typedef struct {
-    SemaphoreHandle_t mtx;
-    punch_record_t    rec;
-    uint32_t          gen;          /* 每完成一次事务 +1（0 = 还没有事件） */
-} evt_slot_t;
-
-static evt_slot_t s_evt;
-
-/* punch 完成回调（punch_task 上下文）：只许快拷 + gen++，绝不阻塞 */
-static void on_punch_done(const punch_record_t *rec, void *ctx)
-{
-    (void)ctx;
-    if (rec == NULL || s_evt.mtx == NULL) {
-        return;
-    }
-    if (xSemaphoreTake(s_evt.mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
-        s_evt.rec = *rec;
-        s_evt.gen++;
-        uint32_t g = s_evt.gen;
-        xSemaphoreGive(s_evt.mtx);
-        /* ★§74 联调锚点：每次打卡事务上抛必打这行 */
-        ESP_LOGI(TAG, "evt gen=%u type=%s err=%s name=%s",
-                 (unsigned)g, rec->clear_op ? "clear" : "punch",
-                 esp_err_to_name(rec->err), rec->name);
-    }
-}
 
 /* ---------------------------------------------------------------------------
  *  小工具
@@ -316,112 +288,15 @@ static esp_err_t handler_companion_stats(httpd_req_t *req)
 }
 
 /* ---------------------------------------------------------------------------
- *  Handler 2：GET /api/punch/last?gen=N  打卡事件轮询（1 s 一拍）
- *
- *   gen == 当前代 → {"gen":G}              （无新事件，前端继续等）
- *   gen != 当前代 → {"gen":G,"has":1,...}  （带全量快照；has=0 表示槽里
- *                                            还没有任何事务完成过）
- * ------------------------------------------------------------------------- */
-static esp_err_t handler_punch_last(httpd_req_t *req)
-{
-    log_req(req, "punch/last");
-
-    char gen_s[16] = "0";
-    query_get(req, "gen", gen_s, sizeof(gen_s));
-    uint32_t client_gen = (uint32_t)strtoul(gen_s, NULL, 10);
-
-    char body[768];
-    char name_e[FACE_NAME_MAX * 2];
-    char path_e[PUNCH_PATH_MAX * 2];
-
-    xSemaphoreTake(s_evt.mtx, portMAX_DELAY);
-    uint32_t cur_gen = s_evt.gen;
-    int has_new = (cur_gen != client_gen);
-    punch_record_t rec = s_evt.rec;
-    xSemaphoreGive(s_evt.mtx);
-
-    /* ★ body 直接填好交给 send_json（内部按 strlen 发送），不留"设而不读"
-     *   的长度变量 —— GCC15 -Wunused-but-set-variable 在 -Werror 下是硬错误 */
-    if (!has_new) {
-        snprintf(body, sizeof(body), "{\"gen\":%u}", (unsigned)cur_gen);
-    } else if (cur_gen == 0) {
-        /* 槽还没发生过任何事务：把代号给出去，快照无意义 */
-        snprintf(body, sizeof(body), "{\"gen\":0,\"has\":0}");
-    } else {
-        json_esc(name_e, sizeof(name_e), rec.name);
-        json_esc(path_e, sizeof(path_e), rec.path);
-        snprintf(body, sizeof(body),
-                     "{\"gen\":%u,\"has\":1,\"type\":\"%s\",\"err\":\"%s\","
-                     "\"name\":\"%s\",\"person_id\":%d,\"score\":%.3f,"
-                     "\"path\":\"%s\",\"time_valid\":%s,\"elapsed_ms\":%u}",
-                     (unsigned)cur_gen,
-                     rec.clear_op ? "clear" : "punch",
-                     esp_err_to_name(rec.err),
-                     name_e, rec.person_id, (double)rec.score, path_e,
-                     rec.time_valid ? "true" : "false",
-                     (unsigned)rec.elapsed_ms);
-        ESP_LOGI(TAG, "punch/last served gen=%u %s", (unsigned)cur_gen,
-                 rec.clear_op ? "clear" : rec.name);
-    }
-    return send_json(req, body);
-}
-
-/* ---------------------------------------------------------------------------
- *  Handler 3：GET /api/attendance/list  打卡流水（最新在前）
- * ------------------------------------------------------------------------- */
-static esp_err_t handler_attendance_list(httpd_req_t *req)
-{
-    log_req(req, "attendance/list");
-    int64_t t0 = esp_timer_get_time();
-
-    punch_log_t *logs = heap_caps_malloc(sizeof(punch_log_t) * PUNCH_LOG_MAX,
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!logs) {
-        return send_json(req, "{\"error\":\"no_mem\"}");
-    }
-    int n = punch_service_log_read(logs, PUNCH_LOG_MAX);
-
-    /* 流式拼 JSON：大数组不落地（128 条 × ~120 B，落地也就 16 KB，但流式
-     * 是本文件"不占大内存"纪律的统一姿势） */
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_send_chunk(req, "{\"rows\":[", -1);
-    char line[512], name_e[FACE_NAME_MAX * 2], rel_e[PUNCH_REL_MAX * 2];
-    for (int i = n - 1; i >= 0; i--) {          /* 倒序：最新的在数组头 */
-        json_esc(name_e, sizeof(name_e), logs[i].name);
-        json_esc(rel_e, sizeof(rel_e), logs[i].rel);
-        int m = snprintf(line, sizeof(line),
-                         "%s{\"seq\":%d,\"person_id\":%d,\"name\":\"%s\","
-                         "\"date\":\"%s\",\"time\":\"%s\",\"rel\":\"%s\","
-                         "\"score\":%.3f,\"epoch_s\":%lld}",
-                         (i == n - 1) ? "" : ",",
-                         logs[i].seq, logs[i].person_id, name_e,
-                         logs[i].date, logs[i].time, rel_e,
-                         (double)logs[i].score, (long long)logs[i].epoch_s);
-        if (httpd_resp_send_chunk(req, line, m) != ESP_OK) {
-            heap_caps_free(logs);
-            ESP_LOGW(TAG, "attendance/list send fail");
-            return ESP_FAIL;
-        }
-    }
-    heap_caps_free(logs);
-    httpd_resp_send_chunk(req, "]}", -1);
-    httpd_resp_send_chunk(req, NULL, 0);
-
-    ESP_LOGI(TAG, "attendance/list %d rows in %u ms",
-             n, (unsigned)((esp_timer_get_time() - t0) / 1000));
-    return ESP_OK;
-}
-
-/* ---------------------------------------------------------------------------
  *  Handler 4：GET /api/media/list?path=/sdcard/xxx  目录 JSON
+ *  （punch/last、attendance/list、wallpaper 端点已迁到业务层 web_business_endpoints.c）
  * ------------------------------------------------------------------------- */
 static esp_err_t handler_media_list(httpd_req_t *req)
 {
     log_req(req, "media/list");
     int64_t t0 = esp_timer_get_time();
 
-    char path[PUNCH_PATH_MAX];
+    char path[WEB_PATH_MAX];
     if (query_get(req, "path", path, sizeof(path)) != ESP_OK ||
         !path_safe(path)) {
         return send_json(req, "{\"error\":\"bad_path\"}");
@@ -433,7 +308,7 @@ static esp_err_t handler_media_list(httpd_req_t *req)
         return send_json(req, "{\"error\":\"opendir\"}");
     }
 
-    char path_e[PUNCH_PATH_MAX * 2];
+    char path_e[WEB_PATH_MAX * 2];
     json_esc(path_e, sizeof(path_e), path);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -453,8 +328,8 @@ static esp_err_t handler_media_list(httpd_req_t *req)
         /* ★ GCC15 format-truncation 纪律（同 record_video_service 的
          *   _Static_assert 惯例）：path 最坏 159 + '/' + d_name 最坏 255，
          *   必须 416 才装得下 —— 编译期锁死"最坏输出 < 容量"。 */
-        char full[PUNCH_PATH_MAX + 256];    /* 160 + 256 = 416 */
-        _Static_assert(sizeof(full) > (PUNCH_PATH_MAX - 1) + 1 + 255,
+        char full[WEB_PATH_MAX + 256];    /* 160 + 256 = 416 */
+        _Static_assert(sizeof(full) > (WEB_PATH_MAX - 1) + 1 + 255,
                        "full must hold worst path + '/' + worst d_name");
         snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
         struct stat st;
@@ -491,7 +366,7 @@ static esp_err_t handler_media_file(httpd_req_t *req)
     log_req(req, "media/file");
     int64_t t0 = esp_timer_get_time();
 
-    char path[PUNCH_PATH_MAX];
+    char path[WEB_PATH_MAX];
     if (query_get(req, "path", path, sizeof(path)) != ESP_OK ||
         !path_safe(path)) {
         return send_json(req, "{\"error\":\"bad_path\"}");
@@ -562,7 +437,7 @@ static esp_err_t get_avi_path(httpd_req_t *req, char *path, size_t len)
 static esp_err_t handler_media_info(httpd_req_t *req)
 {
     log_req(req, "media/info");
-    char path[PUNCH_PATH_MAX];
+    char path[WEB_PATH_MAX];
     if (get_avi_path(req, path, sizeof(path)) != ESP_OK) {
         return send_json(req, "{\"error\":\"bad_path\"}");
     }
@@ -593,7 +468,7 @@ static esp_err_t handler_media_info(httpd_req_t *req)
  *  线性劣化；回退/换文件才走重开慢路径。后来者抢占会话（慢路径兜底）。
  * ------------------------------------------------------------------------- */
 typedef struct {
-    char         path[PUNCH_PATH_MAX];
+    char         path[WEB_PATH_MAX];
     avi_demux_t *d;
     long         next;      /* 会话中下一次 avi_demux_next_frame 的帧号 */
     uint32_t     total;     /* 总帧数（打开时缓存，夹取用） */
@@ -658,7 +533,7 @@ static esp_err_t handler_media_frame(httpd_req_t *req)
     log_req(req, "media/frame");
     int64_t t0 = esp_timer_get_time();
 
-    char path[PUNCH_PATH_MAX];
+    char path[WEB_PATH_MAX];
     if (get_avi_path(req, path, sizeof(path)) != ESP_OK) {
         return send_json(req, "{\"error\":\"bad_path\"}");
     }
@@ -717,7 +592,7 @@ static esp_err_t handler_media_frames(httpd_req_t *req)
     log_req(req, "media/frames");
     int64_t t0 = esp_timer_get_time();
 
-    char path[PUNCH_PATH_MAX];
+    char path[WEB_PATH_MAX];
     if (get_avi_path(req, path, sizeof(path)) != ESP_OK) {
         return send_json(req, "{\"error\":\"bad_path\"}");
     }
@@ -808,7 +683,7 @@ typedef struct {
 } upload_dir_t;
 
 static const upload_dir_t s_updirs[] = {
-    { "wallpaper", WALLPAPER_POOL_DIR,      ".jpg,.jpeg", WALLPAPER_MAX_BYTES },
+    { "wallpaper", SDCARD_MNT_PATH "/wallpaper", ".jpg,.jpeg", WALLPAPER_MAX_BYTES },
     { "music",     SDCARD_MNT_PATH"/music", ".mp3,.wav",  MUSIC_MAX_BYTES },
 };
 
@@ -861,96 +736,6 @@ static bool ext_allowed(const char *name, const upload_dir_t *u)
 }
 
 /* ---------------------------------------------------------------------------
- *  GET /api/wallpaper/list —— 池列表 + 当前壁纸名
- * ------------------------------------------------------------------------- */
-static esp_err_t handler_wallpaper_list(httpd_req_t *req)
-{
-    log_req(req, "wallpaper/list");
-
-    char cur[80] = "";
-    wallpaper_service_get_current_name(cur, sizeof(cur));
-    char cur_e[160];
-    json_esc(cur_e, sizeof(cur_e), cur);
-
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    char head[224];
-    int hn = snprintf(head, sizeof(head), "{\"current\":\"%s\",\"files\":[", cur_e);
-    httpd_resp_send_chunk(req, head, hn);
-
-    char line[384], nm_e[160];
-    int count = 0;
-    DIR *d = opendir(WALLPAPER_POOL_DIR);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            const char *nm = ent->d_name;
-            const char *ext = strrchr(nm, '.');
-            if (!ext || (strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) {
-                continue;
-            }
-            char full[PUNCH_PATH_MAX + 160];
-            _Static_assert(sizeof(full) > (PUNCH_PATH_MAX - 1) + 1 + 79,
-                           "full must hold worst path + '/' + worst name");
-            snprintf(full, sizeof(full), "%s/%s", WALLPAPER_POOL_DIR, nm);
-            struct stat st;
-            long long size = 0;
-            if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
-                size = (long long)st.st_size;
-            }
-            json_esc(nm_e, sizeof(nm_e), nm);
-            int m = snprintf(line, sizeof(line), "%s{\"name\":\"%s\",\"size\":%lld}",
-                             count ? "," : "", nm_e, size);
-            if (httpd_resp_send_chunk(req, line, m) != ESP_OK) {
-                closedir(d);
-                return ESP_FAIL;
-            }
-            count++;
-        }
-        closedir(d);
-    }
-    httpd_resp_send_chunk(req, "]}", -1);
-    httpd_resp_send_chunk(req, NULL, 0);
-    return ESP_OK;
-}
-
-/* ---------------------------------------------------------------------------
- *  POST /api/wallpaper/set?name=xxx.jpg —— 设为当前壁纸（异步切换）
- * ------------------------------------------------------------------------- */
-static esp_err_t handler_wallpaper_set(httpd_req_t *req)
-{
-    log_req(req, "wallpaper/set");
-
-    char name[UPNAME_MAX] = "";
-    if (query_get(req, "name", name, sizeof(name)) != ESP_OK || !name_safe(name)) {
-        return send_json(req, "{\"error\":\"bad_name\"}");
-    }
-    const char *ext = strrchr(name, '.');
-    if (!ext || (strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) {
-        return send_json(req, "{\"error\":\"bad_ext\"}");
-    }
-    /* 提前给明确错误：名字必须在池内（request_set 侧还会再校验一次） */
-    char full[PUNCH_PATH_MAX + UPNAME_MAX];
-    _Static_assert(sizeof(full) > (PUNCH_PATH_MAX - 1) + 1 + (UPNAME_MAX - 1),
-                   "full must hold worst path + '/' + worst name");
-    snprintf(full, sizeof(full), "%s/%s", WALLPAPER_POOL_DIR, name);
-    struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
-        return send_json(req, "{\"error\":\"not_in_pool\"}");
-    }
-
-    esp_err_t e = wallpaper_service_request_set(name);
-    if (e != ESP_OK) {
-        char body[96];
-        snprintf(body, sizeof(body), "{\"error\":\"busy\",\"rc\":\"%s\"}",
-                 esp_err_to_name(e));
-        return send_json(req, body);
-    }
-    ESP_LOGI(TAG, "wallpaper set -> '%s'", name);
-    return send_json(req, "{\"ok\":1}");
-}
-
-/* ---------------------------------------------------------------------------
  *  POST /api/upload?dir=wallpaper|music&name=xxx —— 原始 body 流式落盘
  *  前端用 XHR 直接发文件二进制（不搞 multipart，文件名走 query）。
  * ------------------------------------------------------------------------- */
@@ -977,7 +762,7 @@ static esp_err_t handler_upload(httpd_req_t *req)
         return send_json(req, "{\"error\":\"too_large\"}");
     }
 
-    char full[PUNCH_PATH_MAX + UPNAME_MAX];
+    char full[WEB_PATH_MAX + UPNAME_MAX];
     snprintf(full, sizeof(full), "%s/%s", u->dir, name);
     /* ★ §75 补充 2 修订：空卡上目录不存在时先补建（EEXIST 无害）——
      *   music 由"设备录一次音"顺带创建、wallpaper 此前没人建，纯格式化空卡
@@ -1020,15 +805,11 @@ static esp_err_t handler_upload(httpd_req_t *req)
                               ? "{\"error\":\"too_large\"}" : "{\"error\":\"recv\"}");
     }
 
-    /* 壁纸特检：800x480 JPEG，不合格当场删——脏文件绝不进池 */
-    if (strcmp(u->tag, "wallpaper") == 0) {
-        esp_err_t v = wallpaper_service_validate_file(full);
-        if (v != ESP_OK) {
-            unlink(full);
-            ESP_LOGW(TAG, "upload rejected: '%s' not a 800x480 JPEG (%s), removed",
-                     name, esp_err_to_name(v));
-            return send_json(req, "{\"error\":\"not_800x480_jpeg\"}");
-        }
+    /* 业务校验（如壁纸 800x480 JPEG）：钩子由业务层注册，web_server 不认识具体业务 */
+    if (s_upload_validator != NULL && !s_upload_validator(u->tag, full)) {
+        unlink(full);
+        ESP_LOGW(TAG, "upload rejected by business validator: '%s', removed", name);
+        return send_json(req, "{\"error\":\"not_800x480_jpeg\"}");
     }
     ESP_LOGI(TAG, "upload ok: %s (%lld B)", full, total);
     return send_json(req, "{\"ok\":1}");
@@ -1053,7 +834,7 @@ static esp_err_t handler_file_delete(httpd_req_t *req)
     if (query_get(req, "name", name, sizeof(name)) != ESP_OK || !name_safe(name)) {
         return send_json(req, "{\"error\":\"bad_name\"}");
     }
-    char full[PUNCH_PATH_MAX + UPNAME_MAX];
+    char full[WEB_PATH_MAX + UPNAME_MAX];
     snprintf(full, sizeof(full), "%s/%s", u->dir, name);
     struct stat st;
     if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -2525,15 +2306,13 @@ static esp_err_t handler_api_apps_publish(httpd_req_t *req)
 static const httpd_uri_t s_uris[] = {
     { .uri = "/",                    .method = HTTP_GET,    .handler = handler_index,             .user_ctx = NULL },
     { .uri = "/api/companion/stats", .method = HTTP_GET,    .handler = handler_companion_stats,   .user_ctx = NULL },
-    { .uri = "/api/punch/last",      .method = HTTP_GET,    .handler = handler_punch_last,        .user_ctx = NULL },
-    { .uri = "/api/attendance/list", .method = HTTP_GET,    .handler = handler_attendance_list,   .user_ctx = NULL },
+    /* punch/last、attendance/list 由业务层 web_business_endpoints.c 注册 */
     { .uri = "/api/media/list",      .method = HTTP_GET,    .handler = handler_media_list,        .user_ctx = NULL },
     { .uri = "/api/media/file",      .method = HTTP_GET,    .handler = handler_media_file,        .user_ctx = NULL },
     { .uri = "/api/media/info",      .method = HTTP_GET,    .handler = handler_media_info,        .user_ctx = NULL },
     { .uri = "/api/media/frame",     .method = HTTP_GET,    .handler = handler_media_frame,       .user_ctx = NULL },
     { .uri = "/api/media/frames",    .method = HTTP_GET,    .handler = handler_media_frames,      .user_ctx = NULL },
-    { .uri = "/api/wallpaper/list",  .method = HTTP_GET,    .handler = handler_wallpaper_list,    .user_ctx = NULL },
-    { .uri = "/api/wallpaper/set",   .method = HTTP_POST,   .handler = handler_wallpaper_set,     .user_ctx = NULL },
+    /* wallpaper/list、wallpaper/set 由业务层 web_business_endpoints.c 注册 */
     { .uri = "/api/upload",          .method = HTTP_POST,   .handler = handler_upload,            .user_ctx = NULL },
     { .uri = "/api/file",            .method = HTTP_DELETE, .handler = handler_file_delete,       .user_ctx = NULL },
     /* ---- S9 §3.5 动作端点（受理即返回；长事务走 gen 轮询）---- */
@@ -2582,19 +2361,17 @@ static const httpd_uri_t s_stream_uris[] = {
     { .uri = "/stream.mjpg", .method = HTTP_GET, .handler = handler_stream_mjpg, .user_ctx = NULL },
 };
 
+void web_server_set_upload_validator(web_upload_validator_fn fn)
+{
+    s_upload_validator = fn;
+}
+
 esp_err_t web_server_init(void)
 {
     static bool s_started = false;
     if (s_started) {
         return ESP_OK;
     }
-
-    memset(&s_evt, 0, sizeof(s_evt));
-    s_evt.mtx = xSemaphoreCreateMutex();
-    if (!s_evt.mtx) {
-        return ESP_ERR_NO_MEM;
-    }
-    punch_service_set_done_cb(on_punch_done, NULL);
 
     memset(&s_act, 0, sizeof(s_act));
     s_act.mtx = xSemaphoreCreateMutex();

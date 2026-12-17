@@ -17,39 +17,12 @@
 #include "esp_log.h"
 
 #include "platform/port_display.h"
-#include "lvgl.h"
+#include "platform/port_ui.h"
 
 #define TAG "SCREEN_SHOT"
 
-/* 直读 framebuffer 时，如何确保拿到的是"正在显示"的那一块？
- * 在 flush 回调（整屏、last）里记下 px_map —— 此刻还没换 buffer，
- * 它就是要扫描输出的那一块。之后持 LVGL 锁再拷，LVGL 不会写它。 */
-static lv_display_flush_cb_t s_port_flush_cb;
-static void                 *s_on_screen_fb;
-
-static void screen_shot_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
-{
-    if (lv_display_flush_is_last(disp)) {
-        s_on_screen_fb = px_map;
-    }
-    if (s_port_flush_cb) {
-        s_port_flush_cb(disp, area, px_map);
-    }
-}
-
-/** 调用方必须持有 LVGL 锁 */
-static void screen_shot_ensure_hook(void)
-{
-    lv_display_t *disp = lv_display_get_default();
-    if (disp == NULL || lv_display_get_flush_cb(disp) == screen_shot_flush_cb) {
-        return;
-    }
-    s_port_flush_cb = lv_display_get_flush_cb(disp);
-    if (s_port_flush_cb != NULL) {
-        lv_display_set_flush_cb(disp, screen_shot_flush_cb);
-        ESP_LOGI(TAG, "flush hook installed");
-    }
-}
+/* 直读 framebuffer 时的在屏缓冲记录由 UI 层 flush 钩子维护（port_ui_screen_shot_*），
+ * 本服务不再直接依赖 LVGL（layer_guard G4）。 */
 
 esp_err_t screen_shot_take(uint8_t **rgb565, int *w, int *h, int scale)
 {
@@ -91,12 +64,12 @@ esp_err_t screen_shot_take(uint8_t **rgb565, int *w, int *h, int scale)
         return ESP_ERR_TIMEOUT;
     }
 
-    screen_shot_ensure_hook();
+    port_ui_screen_shot_hook();
     /* ★ 2026-12-09：这里曾试过"句柄为空就 lv_refr_now 整屏刷一次"，实测会把设备
      *   直接打死（在 httpd 任务里强制刷新与 LVGL 任务抢刷新上下文）。因此不做
      *   主动重刷：hook 装好后下一帧自然会把在屏缓冲记下来，第二次请求就能取到。
      *   优先用 flush 时记下的"在屏"缓冲；首次抓图/软件旋转等异常时退回 fb[0] */
-    const void *on_screen = s_on_screen_fb;
+    const void *on_screen = port_ui_screen_shot_on_screen_fb();
     /* ★ 2026-12-11：面板当前扫描的 fb 才是"屏幕上真正看到的"。
      *   RAW 小应用独占期间 LVGL 不 flush，s_on_screen_fb 会停在旧的那一块；
      *   只靠它抓图会抓到应用没在显示的画面（实测：只有背景、没有图元）。 */

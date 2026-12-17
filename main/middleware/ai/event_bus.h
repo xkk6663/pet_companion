@@ -47,6 +47,14 @@ void event_bus_init(void);
 /** 注册事件出口（xiaozhi_service 的 notify 桥；覆盖式） */
 void event_bus_set_evt_cb(xiaozhi_evt_cb_t cb);
 
+/** 下行 {"type":"action"} 的业务处理器（由业务层注册；返回 true 表示已受理） */
+typedef bool (*event_bus_action_cb_t)(const char *line);
+void event_bus_set_action_cb(event_bus_action_cb_t cb);
+
+/** 下行 {"type":"system"} 的业务命令处理器（explain/punch/light/capture；返回 true 表示已受理） */
+typedef bool (*event_bus_system_cb_t)(const char *cmd, const char *line);
+void event_bus_set_system_cb(event_bus_system_cb_t cb);
+
 /**
  * @brief 处理一条完整的下行 JSON（由 ws_client 的收包回调调用）
  */

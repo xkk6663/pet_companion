@@ -7,7 +7,7 @@
 #include "button_service.h"
 #include "esp_log.h"
 #include "esp_err.h"
-#include "bsp/esp-bsp.h"
+#include "platform/port_adc.h"
 #include "iot_button.h"
 #include "button_adc.h"
 #include "freertos/FreeRTOS.h"
@@ -20,8 +20,7 @@
  * ★ 为什么挂 SET 长按：pet_overlay_key_feed() 只用 SET 的 SINGLE_CLICK，
  *   MODE 的 PRESS_DOWN 被 PTT 占用，VOL± 是音量 —— 长按是唯一空闲手势。 */
 #if CONFIG_MIC_FE_PROBE_RUNTIME_SWITCH
-// layer-guard:ignore 本行只在 CONFIG_MIC_FE_PROBE_RUNTIME_SWITCH=y（调试探针）时参与编译；
-// 当前 sdkconfig 为 n（已确认），默认构建与 audio 层零耦合。
+/* layer-guard:ignore 仅在 CONFIG_MIC_FE_PROBE_RUNTIME_SWITCH=y（调试探针）时参与编译；当前 n */
 #include "mic_frontend.h"
 #endif
 
@@ -174,8 +173,8 @@ void button_service_init(void)
     s_vol_mutex = xSemaphoreCreateMutex();
     s_vol_queue = xQueueCreate(4, sizeof(btn_vol_msg_t));
 
-    ESP_ERROR_CHECK(bsp_adc_initialize());
-    adc_oneshot_unit_handle_t adc = bsp_adc_get_handle();
+    ESP_ERROR_CHECK(port_adc_init());
+    adc_oneshot_unit_handle_t adc = port_adc_get_handle();
 
     const button_config_t btn_cfg = {0};
     for (int i = 0; i < BTN_ID_NUM; i++) {

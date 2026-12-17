@@ -16,7 +16,8 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_err.h"
-#include "bsp/esp-bsp.h"                 /* L1 驱动：codec 初始化必须走板级包 */
+#include "esp_codec_dev.h"               /* 仅 .c 引厂商驱动接口；公共头已解耦（G3） */
+#include "platform/port_audio.h"         /* L0 端口：codec 板级初始化，BSP 依赖已收口 */
 #include "platform/board_map.h"
 #include "audio_service.h"
 #include "middleware/mem_diag.h"
@@ -83,15 +84,15 @@ static void handle_play_file(const char *path);
 void audio_service_init(void)
 {
     /* Speaker */
-    spk_codec_dev = bsp_audio_codec_speaker_init();
+    spk_codec_dev = port_audio_speaker_init();
     /* ★ P0-4：初始化期 fail-fast 保留（规范 A1 允许），但先落一条带三元组的日志再 abort。
      * 裸 assert 有两个问题：NDEBUG 下被编译掉（失败变**静默**）、现场没有任何内存证据。 */
-    MEM_FAIL_FAST(spk_codec_dev, TAG, "bsp_audio_codec_speaker_init()", 0);
+    MEM_FAIL_FAST(spk_codec_dev, TAG, "port_audio_speaker_init()", 0);
     esp_codec_dev_set_out_vol(spk_codec_dev, DEFAULT_VOLUME);
 
 #if BOARD_HAS_AUDIO_MIC
-    mic_codec_dev = bsp_audio_codec_microphone_init();
-    MEM_FAIL_FAST(mic_codec_dev, TAG, "bsp_audio_codec_microphone_init()", 0);
+    mic_codec_dev = port_audio_microphone_init();
+    MEM_FAIL_FAST(mic_codec_dev, TAG, "port_audio_microphone_init()", 0);
     esp_codec_dev_set_in_gain(mic_codec_dev, 50.0);
 #endif
 
@@ -161,10 +162,8 @@ esp_err_t audio_service_ext_claim(const audio_ext_fmt_t *fmt)
         .sample_rate = fmt->sample_rate,
         .channel = fmt->channels,
         .bits_per_sample = fmt->bits,
-#if !defined(BSP_BOARD_M5STACK_TAB5)
-        .mclk_multiple = I2S_MCLK_MULTIPLE_384,
-#endif
     };
+    port_audio_apply_board_mclk(&fs);
     err = esp_codec_dev_open(spk_codec_dev, &fs);
     if (err == ESP_OK) {
         s_ext_mode = AUDIO_EXT_STREAM;
@@ -348,10 +347,8 @@ static void handle_play_file(const char *path)
         .sample_rate = hdr.sample_rate,
         .channel = hdr.num_channels,
         .bits_per_sample = hdr.bits_per_sample,
-#if !defined(BSP_BOARD_M5STACK_TAB5)
-        .mclk_multiple = I2S_MCLK_MULTIPLE_384,
-#endif
     };
+    port_audio_apply_board_mclk(&fs);
     esp_codec_dev_open(spk_codec_dev, &fs);
 
     bool stopped = false;

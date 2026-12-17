@@ -15,7 +15,7 @@
 
 #define TAG "WEB_ACT"
 
-#define WEB_ACTION_MAX 8
+#define WEB_ACTION_MAX 16    /* 业务动作端点 + 打卡/壁纸端点共 10+，静态槽扩容 */
 
 typedef struct {
     const char    *uri;

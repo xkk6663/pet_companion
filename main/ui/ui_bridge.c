@@ -11,6 +11,8 @@
 
 #include "lvgl.h"
 
+#include "esp_log.h"
+
 #include "overlay_manager.h"
 #include "page_main.h"
 #include "page_manager.h"
@@ -83,4 +85,37 @@ void port_ui_miniapp_close_if_open(void)
 void *port_ui_binfont_get(void)
 {
     return (void *)ui_binfont_get();
+}
+
+/* 抓屏用的 flush 钩子：记录"正在显示"的 framebuffer，供 screen_shot 服务读取。
+ * 放在 UI 层，middleware 不再直接 include lvgl.h（layer_guard G4）。 */
+static lv_display_flush_cb_t s_shot_orig_flush;
+static void                 *s_shot_on_screen_fb;
+
+static void shot_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    if (lv_display_flush_is_last(disp)) {
+        s_shot_on_screen_fb = px_map;
+    }
+    if (s_shot_orig_flush != NULL) {
+        s_shot_orig_flush(disp, area, px_map);
+    }
+}
+
+void port_ui_screen_shot_hook(void)
+{
+    lv_display_t *disp = lv_display_get_default();
+    if (disp == NULL || lv_display_get_flush_cb(disp) == shot_flush_cb) {
+        return;
+    }
+    s_shot_orig_flush = lv_display_get_flush_cb(disp);
+    if (s_shot_orig_flush != NULL) {
+        lv_display_set_flush_cb(disp, shot_flush_cb);
+        ESP_LOGI("UI_BRIDGE", "screen shot flush hook installed");
+    }
+}
+
+void *port_ui_screen_shot_on_screen_fb(void)
+{
+    return s_shot_on_screen_fb;
 }

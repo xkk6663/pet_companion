@@ -39,7 +39,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "esp_err.h"
-#include "esp_codec_dev.h"
+
+/* 与 esp_codec_dev.h 的 typedef 保持同型；公共头不引厂商驱动头（layer_guard G3）。 */
+typedef void *esp_codec_dev_handle_t;
 
 #ifdef __cplusplus
 extern "C" {

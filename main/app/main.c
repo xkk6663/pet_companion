@@ -32,6 +32,7 @@
 #include "middleware/bluetooth/bt_push_service.h"    /* ★ A2DP Source 推流管线 */
 #include "middleware/ai/xiaozhi_service.h"
 #include "middleware/ai/ai_action_endpoints.h"   /* ★ P2：网页动作端点登记 */
+#include "middleware/ai/web_business_endpoints.h" /* 打卡/壁纸业务端点登记 */
 #include "middleware/ai/cloud_media_service.h"   /* ★ S9 P6：云端生图落盘 */
 #include "middleware/periph/fs_service.h"
 #include "middleware/periph/sdcard_service.h"
@@ -829,6 +830,7 @@ void app_main(void)
         /* 不注册 on_wifi_evt：校时/天气依赖 UI 与 net_time 服务，安全模式不启用。 */
         wifi_manager_set_sys_cb(NULL);
         wifi_manager_init();
+        web_business_endpoints_init();
         esp_err_t we = web_server_init();
         ESP_LOGW(TAG, "SAFE MODE ready (web=%s). POST /api/recovery/clear then "
                       "/api/system/reboot to leave safe mode.",
@@ -1081,6 +1083,7 @@ void app_main(void)
      *   camera/media 各服务之后 —— 订阅 punch 完成回调要求其已 init。 */
     /* ★ P2：业务动作端点必须在 web 服务起路由**之前**登记（注册表只读启动） */
     ai_action_endpoints_init();
+    web_business_endpoints_init();
     web_server_init();
     MEM_STAGE(TAG, "after web_server_init");
     /* ★ S9 P6：云端图片（生图 / 拍照解释的配图）下载 → SD → 硬件解码 → 桌宠显示。

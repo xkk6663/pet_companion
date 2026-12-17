@@ -26,17 +26,14 @@
 #include "xiaozhi_service.h"
 #include "ws_client.h"
 #include "cloud_media_service.h"
-#include "ai_action.h"
-#include "ai_camera.h"
-#include "ai_light.h"
-#include "ai_punch.h"
-#include "middleware/camera/capture_service.h"
 #include "middleware/periph/safe_reboot.h"
 #include "middleware/audio/audio_service.h"
 
 static const char *TAG = "EVT";
 
 static xiaozhi_evt_cb_t s_cb;
+static event_bus_action_cb_t s_action_cb;
+static event_bus_system_cb_t s_system_cb;
 
 static char s_cmd_table[EVENT_BUS_CMD_MAX][32];
 static int  s_cmd_count;
@@ -71,7 +68,7 @@ static void abs_url(const char *in, char *out, size_t out_size)
     snprintf(out + used, out_size - used, "%s", in);
 }
 
-static void handle_system(cJSON *root)
+static void handle_system(cJSON *root, const char *line)
 {
     cJSON *cmd = cJSON_GetObjectItem(root, "cmd");
     if (!cJSON_IsString(cmd)) {
@@ -99,42 +96,6 @@ static void handle_system(cJSON *root)
         ESP_LOGI(TAG, "set_volume(%d)", vol);
         return;
     }
-    if (strcmp(c, "explain") == 0) {
-        /* 云端要"看看眼前"（S9 裁决 5）：设备拍照 → 上传网关 → WS image_req。
-         * 本函数在 WS 收包任务上下文 ⇒ 只能"受理即返回"（红线：收包任务
-         * 不得阻塞），真正的相机事务在 ai_camera 的一次性任务里。 */
-        cJSON *q = cJSON_GetObjectItem(root, "text");
-        esp_err_t e = ai_camera_explain_cloud(cJSON_IsString(q) ? q->valuestring : NULL);
-        ESP_LOGI(TAG, "explain -> %s", esp_err_to_name(e));
-        return;
-    }
-    if (strcmp(c, "punch") == 0) {
-        /* 云端发起打卡（等价于 HTTP /api/punch；会话结论回 chat 通道） */
-        esp_err_t e = ai_punch_trigger();
-        ESP_LOGI(TAG, "punch -> %s", esp_err_to_name(e));
-        return;
-    }
-    if (strcmp(c, "light") == 0) {
-        /* {"cmd":"light","set":{"power":true,"brightness":40,"rgb":[255,180,90]}} */
-        cJSON *set = cJSON_GetObjectItem(root, "set");
-        if (!cJSON_IsObject(set)) {
-            ESP_LOGW(TAG, "light: missing 'set' object");
-            return;
-        }
-        char *js = cJSON_PrintUnformatted(set);
-        if (js) {
-            esp_err_t e = ai_light_set_json(js);
-            ESP_LOGI(TAG, "light -> %s (%s)", esp_err_to_name(e), js);
-            cJSON_free(js);
-        }
-        return;
-    }
-    if (strcmp(c, "capture") == 0) {
-        /* 拍照存 SD（capture_service 受理制非阻塞） */
-        esp_err_t e = capture_service_request();
-        ESP_LOGI(TAG, "capture -> %s", esp_err_to_name(e));
-        return;
-    }
     if (strcmp(c, "command_table") == 0) {
         cJSON *list = cJSON_GetObjectItem(root, "list");
         if (!cJSON_IsArray(list)) {
@@ -154,6 +115,10 @@ static void handle_system(cJSON *root)
             s_cmd_count++;
         }
         ESP_LOGI(TAG, "command_table: %d items", s_cmd_count);
+        return;
+    }
+    /* 业务动作（explain / punch / light / capture）由业务层回调处理，event_bus 只做通道 */
+    if (s_system_cb != NULL && s_system_cb(c, line)) {
         return;
     }
     ESP_LOGI(TAG, "system cmd '%s' ignored (v1)", c);
@@ -232,22 +197,12 @@ void event_bus_on_line(const char *line)
             cloud_media_service_fetch(abs, cJSON_IsString(cap) ? cap->valuestring : "");
         }
     } else if (strcmp(t, "action") == 0) {
-        /* S9 P0 反向工具 relay：网关决定"做什么"，设备负责"真的做"，
-         * 结论异步回 action_result（见 ai_action.h）。
-         * ★ 本函数在 WS 收包任务里跑 ⇒ dispatch 只入队，绝不在这里等。 */
-        cJSON *name = cJSON_GetObjectItem(root, "name");
-        cJSON *id = cJSON_GetObjectItem(root, "id");
-        cJSON *args = cJSON_GetObjectItem(root, "args");
-        char *aj = cJSON_IsObject(args) ? cJSON_PrintUnformatted(args) : NULL;
-        esp_err_t ae = ai_action_dispatch(cJSON_IsString(name) ? name->valuestring : NULL,
-                                          aj, cJSON_IsNumber(id) ? id->valueint : 0);
-        if (aj != NULL) {
-            cJSON_free(aj);
+        /* 反向工具 relay：服务层只做路由，动作分派在业务层回调里（入队，不阻塞收包任务） */
+        if (s_action_cb == NULL || !s_action_cb(line)) {
+            ESP_LOGW(TAG, "action relay not handled (business hooks not ready)");
         }
-        ESP_LOGI(TAG, "action '%s' -> %s",
-                 cJSON_IsString(name) ? name->valuestring : "?", esp_err_to_name(ae));
     } else if (strcmp(t, "system") == 0) {
-        handle_system(root);
+        handle_system(root, line);
     } else if (strcmp(t, "error") == 0) {
         cJSON *code = cJSON_GetObjectItem(root, "code");
         cJSON *msg = cJSON_GetObjectItem(root, "message");
@@ -273,6 +228,16 @@ void event_bus_init(void)
 void event_bus_set_evt_cb(xiaozhi_evt_cb_t cb)
 {
     s_cb = cb;
+}
+
+void event_bus_set_action_cb(event_bus_action_cb_t cb)
+{
+    s_action_cb = cb;
+}
+
+void event_bus_set_system_cb(event_bus_system_cb_t cb)
+{
+    s_system_cb = cb;
 }
 
 const char *event_bus_command_at(int idx)

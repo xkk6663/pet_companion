@@ -49,6 +49,12 @@ void port_ui_miniapp_close_if_open(void);
 /** 取 UI 的中文字体句柄（opaque，调用方按 lv_font_t* 使用；未加载返回 NULL）。 */
 void *port_ui_binfont_get(void);
 
+/** 安装/确认抓屏 flush 钩子（调用方必须已持 LVGL 显示锁）。 */
+void port_ui_screen_shot_hook(void);
+
+/** 取最近一次整屏 flush 记录到的在屏缓冲（可能为 NULL）。 */
+void *port_ui_screen_shot_on_screen_fb(void);
+
 #ifdef __cplusplus
 }
 #endif

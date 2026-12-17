@@ -67,6 +67,10 @@ extern "C" {
  */
 esp_err_t web_server_init(void);
 
+/** 上传完成后的业务校验钩子（如壁纸 800x480 JPEG 检查）；返回 false 由 web_server 删文件。 */
+typedef bool (*web_upload_validator_fn)(const char *dir_tag, const char *path);
+void web_server_set_upload_validator(web_upload_validator_fn fn);
+
 #ifdef __cplusplus
 }
 #endif

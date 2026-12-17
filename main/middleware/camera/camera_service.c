@@ -1,6 +1,6 @@
 /* camera_service.c - OV3660 DVP preview via V4L2 */
 #include "camera_service.h"
-#include "bsp/esp32_s31_korvo_1.h"
+#include "platform/port_camera.h"
 #include "esp_video_device.h"
 #include "esp_video_ioctl.h"       /* ★ VIDIOC_S_DQBUF_TIMEOUT（esp_video 私有扩展） */
 #include "esp_log.h"
@@ -632,11 +632,10 @@ esp_err_t camera_service_start_fmt_owner(camera_frame_cb_t cb, void *user,
     s_cb = cb; s_user = user;
 
     if (!s_bsp_started) {
-        ESP_LOGI(TAG, "bsp_camera_start...");
-        bsp_camera_cfg_t cfg = {0};
-        esp_err_t err = bsp_camera_start(&cfg);
+        ESP_LOGI(TAG, "port_camera_start...");
+        esp_err_t err = port_camera_start();
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "bsp_camera_start fail=%d", err);
+            ESP_LOGE(TAG, "port_camera_start fail=%d", err);
             return err;
         }
         s_bsp_started = true;

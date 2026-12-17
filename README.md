@@ -225,21 +225,21 @@
 - 依赖方向：L2/L0 → L0 接口头（向下/同层）、L4 实现 → 下层头（向下），原先的 14 条 G1/G4 新增违规清零。
 
 护栏全部由脚本强制（`tools/layering/layer_guard.py`，CI 跑 `--fail-on high`），共 10 条规则：
-**G1** 反向依赖、**G2** UI 直接 include BSP / `esp_lcd_*` / `driver/gpio.h`、**G3** 公共头暴露板级硬件类型、**G4** 中间层 include `lvgl.h` / `ui/*`、**G5** 公共头里的 `extern` 可变全局、**G6** 模块环、**G7** 独立组件反向 include `main/`、**G8** UI 直接创建任务或调用 I2C/I2S/GPIO/LCD 硬件 API、**G9** `platform` 之外 include `bsp/*`、**G10** `main/` 下源码未登记分层映射（新增目录自动拦下，防止绕过护栏）。扫描范围按 `COMPONENT_MAP` 纳入 `components/mcu_*` 与 `components/esp_painter`，跳过 `test(s)/` 测试桩，避免同名 `esp_log.h` / `FreeRTOS.h` 污染解析。
+**G1** 反向依赖、**G2** UI 直接 include BSP / `esp_lcd_*` / `driver/gpio.h`、**G3** 公共头暴露板级硬件类型（services / business 层）、**G4** 中间层 include `lvgl.h` / `ui/*`（`platform/port_display.h` 是文档明确的 LVGL port 例外）、**G5** 公共头里的 `extern` 可变全局、**G6** 模块环、**G7** 独立组件反向 include `main/`、**G8** UI 直接创建任务或调用 I2C/I2S/GPIO/LCD 硬件 API、**G9** `platform` 之外 include `bsp/*`、**G10** `main/` 下源码未登记分层映射（新增目录自动拦下，防止绕过护栏）。扫描范围按 `COMPONENT_MAP` 纳入 `components/mcu_*` 与 `components/esp_painter`，跳过 `test(s)/` 测试桩。
 
 ```powershell
-python tools/layering/layer_guard.py                                        # 盘点：32 处存量全部列出
+python tools/layering/layer_guard.py                                        # 盘点：仅剩 4 处存量
 python tools/layering/layer_guard.py --baseline tools/layering/layering_baseline.json  # 只报新增（CI 用）
 ```
 
-> 2026-11-20 解耦之前实测 **55 处跨层违规**（52 high / 3 medium）。本轮把 UI 的 15 处 BSP 依赖、`web_server` 的 5 处业务直调、打卡水印的 `lv_canvas` 上屏全部切开，
-> 降到 **27 处存量**并登记成基线，**新增 0**，CI 已挂这条 step。2026-12-17 收尾把 `web_server` / `port_shell`
-> 的 UI 直连改为经 `platform/port_ui.h`（UI 桥 `ui/ui_bridge.c`）调用，并修正 `layer_guard` 误扫组件测试桩。
-> 随后加固门禁：补映射 `middleware/miniapp`（41 个文件此前绕过护栏）、`mem_diag.h`、`components/esp_painter`，
-> 新增 G8/G9/G10；被新门禁照出的 7 条历史债（4 条 BSP 直连 + 3 条 miniapp LVGL 遗留）登记进基线，
-> 同时清偿 `face_quality.h`（G1）与 `fs_service.h`（G5×2）3 条。
-> 当前基线 **32 条 / 17 文件 / 31 high / 1 medium**，**新增 0**。剩余优化空间集中在：`xiaozhi_service`/`event_bus`
-> 的业务头反向依赖（改注册表/回调）、`camera_service` 与 `web_server` 的跨层直调、以及 3 个 LVGL 遗留适配文件（S18 M5 退休）。
+> 2026-11-20 解耦前实测 **55 处跨层违规**（52 high / 3 medium），先降至 27 条基线；2026-12-17 两轮收尾后
+> 降至 **4 条 / 4 文件 / 3 high / 1 medium，新增 0**：
+> - **G1/G3/G5/G9 全部清零**：`xiaozhi_service`/`event_bus` 的 12 个 `ai_*` 业务头改由 `middleware/ai/ai_stack.c` 注入钩子；
+>   `web_server` 的打卡/壁纸端点迁移到 `web_business_endpoints.c`（经 `web_action` 注册 + 上传校验回调）；
+>   `camera_service`/`safe_reboot` 归为 services 编排；BSP 4 处收口到 `port_audio/port_camera/port_adc/port_sd`；
+>   audio 公共头前向声明 codec handle；`face_quality.h` 抽 `vision_result.h`；`fs_service.h` 全局改访问器；
+> - **G4 仅剩 3 条**：`miniapp/mi_dfn.h`、`miniapp_icon.h`、`miniapp_screen.h` 的 LVGL 遗留适配（随 S18 M5 退休删除）；
+> - **G6 仅剩 1 条**：services 9 方环（待上述遗留适配退休与 AI 注入钩子拆分后拆解）。
 > 单片可回滚的例外写法：`// layer-guard:ignore <理由>`。
 
 ### 3.7 小应用的渲染后端：从"图元回放"走向"官方光栅器"（2026-12-10）
@@ -540,7 +540,7 @@ recovered_miniapps/           云端恢复的 Lua 应用源码（2026-11-30，�
 
 | 规模 | 数值 |
 |---|---|
-| 设备端代码 | **91,443 行 / 241 个 `.c`·`.h`·`.cpp`**（`main/` + `components/mcu_*`，不含 vendor；含 `ui/fonts` 生成的字体 C **23,348 行 / 6 文件**；业务代码 68,095 行 / 235 文件） |
+| 设备端代码 | **91,889 行 / 253 个 `.c`·`.h`·`.cpp`**（`main/` + `components/mcu_*`，不含 vendor；含 `ui/fonts` 生成的字体 C **23,348 行 / 6 文件**；业务代码 68,541 行 / 247 文件） |
 | 云端代码 | **约 6.2k 行 Python**（网关 2,071 + 3 个 AstrBot 插件 + 音源代理 + 记忆工具） |
 | 分层护栏 | 10 条规则（G1~G10），存量违规已登记基线，新增违规 CI 直接失败；按 `COMPONENT_MAP` 纳入 `mcu_*` 与 `esp_painter`，跳过测试桩 |
 

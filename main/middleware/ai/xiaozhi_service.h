@@ -166,6 +166,21 @@ void xiaozhi_service_set_music_evt_cb(xz_music_evt_cb_t cb);
 
 bool xiaozhi_service_music_playing(void);
 
+/* ---- 业务层注入钩子（实现：middleware/ai/ai_stack.c；services 不直接 include ai_*） ---- */
+typedef void (*xiaozhi_ai_result_cb_t)(const char *text);
+
+/** 把业务工具壳挂到 MCP 引擎（16 个工具，引擎空转保留） */
+esp_err_t xiaozhi_ai_attach_tools(void *mcp_engine);
+
+/** 绑定工具结果回调（内部初始化 ai_camera；返回 false 表示相机工具初始化失败） */
+bool xiaozhi_ai_bind_result_cb(xiaozhi_ai_result_cb_t cb);
+
+/** 初始化业务动作层（ai_action + 下行 action/system 回调注册） */
+esp_err_t xiaozhi_ai_init_actions(void);
+
+/** 上报能力表（WS 连上时调用，内部入队不阻塞） */
+void xiaozhi_ai_report_caps(void);
+
 #ifdef __cplusplus
 }
 #endif
